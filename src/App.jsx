@@ -574,7 +574,6 @@ async function analyzeFormVideoWithCoaches({
     const parts = [];
 
     if (videoFile) {
-      // Base64変換で約1.33倍に膨張するため、インライン上限20MBに収まるよう14MBでチェック
       if (videoFile.size > 14 * 1024 * 1024) {
         throw new Error('動画ファイルが大きすぎます（14MB以下・約5〜12秒以内の短い動画を選択してください）');
       }
@@ -616,14 +615,13 @@ async function analyzeFormVideoWithCoaches({
     throw new Error('Gemini APIからの応答が空でした');
   }
 
-  // APIキー未設定時のローカル診断フォールバック
   const isCatcherThrow = category.includes('捕手');
   const isBatting = category.includes('バッティング');
   return {
     sourceEngine: 'ローカル診断モード（映像直接解析はGemini APIキー設定で有効化）',
     score: 100,
     formRating: 82,
-    scoreReason: `${profile.name}選手の体格（${latestBody?.height || 167}cm / ${latestBody?.weight || 58}kg）と${profile.positions.join('・')}の特性を踏まえ、${category}における運動連鎖と怪我予防の最適解を4名の専門家が導き出しました。（※実際の動画フレーム解析を行うには「AI・連携」タブでGemini APIキーを設定してください）`,
+    scoreReason: `${profile.name}選手の体格（${latestBody?.height || 167}cm / ${latestBody?.weight || 58}kg）と${profile.positions.join('・')}の特性を踏まえ、${category}における運動連鎖と怪我予防の最適解を4名の専門家が導き出しました。`,
     goodPoints: isBatting
       ? ['下半身主導でスイング始動しようとする意識が高く、強い打球を生む土台ができています。', 'フィニッシュまで振り切る姿勢が身についており、スイングスピードの向上が期待できます。']
       : isCatcherThrow
@@ -798,7 +796,6 @@ async function generateCoachAdvice({
     }
   }
 
-  // ローカルスマート診断エンジン（APIキー未設定時・フォールバック用）
   const isCatcher = profile.positions.includes('捕手');
   const h = latestBody?.height || 167;
   const w = latestBody?.weight || 58;
@@ -850,10 +847,8 @@ async function generateCoachAdvice({
 // ==========================================
 
 export default function App() {
-  // ナビゲーションタブ状態
-  const [activeTab, setActiveTab] = useState('daily'); // 'daily' | 'video' | 'menu' | 'stats' | 'games' | 'profile' | 'sheets'
+  const [activeTab, setActiveTab] = useState('daily');
 
-  // 永続化データステート
   const [profile, setProfile] = useState(() => {
     const saved = localStorage.getItem('kaito_bb_profile');
     return saved ? JSON.parse(saved) : DEFAULT_PROFILE;
@@ -891,13 +886,11 @@ export default function App() {
 
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
-  // Gemini API設定ステート
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
   const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-2.5-flash');
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
-  // 動画解析ステート（useEffectより先に宣言）
   const [videoCategory, setVideoCategory] = useState('バッティングフォーム');
   const [videoConcern, setVideoConcern] = useState('');
   const [selectedVideoFile, setSelectedVideoFile] = useState(null);
@@ -905,7 +898,6 @@ export default function App() {
   const [isAnalyzingVideo, setIsAnalyzingVideo] = useState(false);
   const [latestVideoResult, setLatestVideoResult] = useState(null);
 
-  // ローカルストレージ同期
   useEffect(() => localStorage.setItem('kaito_bb_profile', JSON.stringify(profile)), [profile]);
   useEffect(() => localStorage.setItem('kaito_bb_body_logs', JSON.stringify(bodyLogs)), [bodyLogs]);
   useEffect(() => localStorage.setItem('kaito_bb_menus', JSON.stringify(menus)), [menus]);
@@ -917,7 +909,6 @@ export default function App() {
   useEffect(() => localStorage.setItem('kaito_bb_gemini_key', geminiApiKey), [geminiApiKey]);
   useEffect(() => localStorage.setItem('kaito_bb_gemini_model', geminiModel), [geminiModel]);
 
-  // 動画プレビューObjectURLのクリーンアップ
   useEffect(() => {
     return () => {
       if (videoPreviewUrl) {
@@ -926,7 +917,6 @@ export default function App() {
     };
   }, [videoPreviewUrl]);
 
-  // Gemini API接続テスト
   const handleTestGeminiConnection = async () => {
     if (!geminiApiKey.trim()) {
       showToast('Gemini APIキーを入力してください', 'error');
@@ -954,14 +944,12 @@ export default function App() {
     }
   };
 
-  // 通知トースト（alert不使用）
   const [toast, setToast] = useState(null);
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
     setTimeout(() => setToast(null), 3500);
   };
 
-  // GAS自動同期ヘルパー
   const syncToGoogleSheets = async (syncType, payloadData) => {
     if (!gasUrl) return;
     try {
@@ -977,7 +965,6 @@ export default function App() {
     }
   };
 
-  // 親子スマホ間クラウド全データ同期（スプレッドシート経由）
   const [isCloudSyncing, setIsCloudSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => localStorage.getItem('kaito_bb_last_synced') || '');
 
@@ -1004,7 +991,7 @@ export default function App() {
       setLastSyncedAt(nowLabel);
       localStorage.setItem('kaito_bb_last_synced', nowLabel);
     } catch (e) {
-      // サイレント失敗（ローカルには保存済み）
+      // silent
     }
   };
 
@@ -1042,7 +1029,6 @@ export default function App() {
     }
   };
 
-  // アプリ起動時にGAS URLが設定されていれば自動で最新データを取得
   useEffect(() => {
     if (gasUrl && gasUrl.trim()) {
       pullFullStateFromCloud(true);
@@ -1050,7 +1036,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 基本計算値
   const { age, grade } = useMemo(() => calculateAgeAndGrade(profile.birthDate), [profile.birthDate]);
   const latestBody = useMemo(() => {
     if (!bodyLogs || bodyLogs.length === 0) return { height: 167.2, weight: 58.0, date: getTodayStr() };
@@ -1061,15 +1046,13 @@ export default function App() {
     [latestBody]
   );
 
-  // ==========================================
-  // タブ1: 今日の自主練・日記ステート＆ハンドラ
-  // ==========================================
+  // タブ1: 今日の自主練・日記
   const [selectedDate, setSelectedDate] = useState(getTodayStr());
   const [isAiLoading, setIsAiLoading] = useState(false);
 
   const selectedDayKey = useMemo(() => {
     const d = new Date(selectedDate + 'T00:00:00');
-    const idx = d.getDay(); // 0=sun, 1=mon...
+    const idx = d.getDay();
     return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][idx];
   }, [selectedDate]);
 
@@ -1185,9 +1168,7 @@ export default function App() {
     }
   };
 
-  // ==========================================
-  // タブ2: AIフォーム動画解析ハンドラ
-  // ==========================================
+  // タブ2: AIフォーム動画解析
   const handleSelectVideoFile = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1250,9 +1231,7 @@ export default function App() {
     }
   };
 
-  // ==========================================
-  // タブ: メニュー設定＆曜日スケジュール管理ハンドラ
-  // ==========================================
+  // タブ3: メニュー設定＆曜日スケジュール
   const [newMenuForm, setNewMenuForm] = useState({
     name: '',
     category: '打撃',
@@ -1340,12 +1319,8 @@ export default function App() {
     if (gasUrl) pushFullStateToCloud({ weeklySchedule: sanitized });
   };
 
-  // ==========================================
-  // タブ3: 集計ダッシュボード（週・月・年・累計）
-// ==========================================
-  // タブ3: 集計ダッシュボード（週・月・年・累計）
-  // ==========================================
-  const [summaryPeriod, setSummaryPeriod] = useState('week'); // 'week' | 'month' | 'year' | 'all'
+  // タブ4: 集計ダッシュボード
+  const [summaryPeriod, setSummaryPeriod] = useState('week');
 
   const aggregatedPracticeStats = useMemo(() => {
     const now = new Date();
@@ -1406,10 +1381,8 @@ export default function App() {
     return days;
   }, [practiceLogs, menus]);
 
-  // ==========================================
-  // タブ4: 試合結果記録 & 成績自動計算（捕手・打撃特化）
-  // ==========================================
-  const [gamePeriodFilter, setGamePeriodFilter] = useState('all'); // 'all' | 'year' | 'month'
+  // タブ5: 試合結果記録
+  const [gamePeriodFilter, setGamePeriodFilter] = useState('all');
   const [showGameForm, setShowGameForm] = useState(false);
   const [newGame, setNewGame] = useState({
     date: getTodayStr(),
@@ -1479,13 +1452,13 @@ export default function App() {
   };
 
   const handleDeleteGame = (id) => {
-    setGames((prev) => prev.filter((g) => g.id !== id));
+    const nextGames = games.filter((g) => g.id !== id);
+    setGames(nextGames);
     showToast('試合記録を削除しました');
+    if (gasUrl) pushFullStateToCloud({ games: nextGames });
   };
 
-  // ==========================================
-  // タブ5: プロフィール・体格記録
-  // ==========================================
+  // タブ6: プロフィール・体格記録
   const [newBody, setNewBody] = useState({
     date: getTodayStr(),
     height: latestBody.height,
@@ -1523,9 +1496,7 @@ export default function App() {
     }
   };
 
-  // ==========================================
-  // タブ6: スプレッドシート連携（GAS & CSV）
-  // ==========================================
+  // タブ7: スプレッドシート連携（GAS & CSV）
   const [copiedGas, setCopiedGas] = useState(false);
 
   const gasScriptCode = `/**
@@ -1623,7 +1594,7 @@ function getOrCreateSheet(ss, name, headers) {
   };
 
   const handleExportCsv = (target) => {
-    let csvContent = '\uFEFF'; // Excel/スプレッドシート文字化け防止BOM
+    let csvContent = '\uFEFF';
     let filename = 'kaito_baseball_export.csv';
 
     if (target === 'practice') {
@@ -1690,14 +1661,11 @@ function getOrCreateSheet(ss, name, headers) {
     reader.readAsText(file);
   };
 
-  // ==========================================
   // 共通コンポーネント: AIコーチ会議結果カード
-  // ==========================================
   const AiCoachPanel = ({ feedback, showApplyButton = false }) => {
     if (!feedback) return null;
     return (
       <div className="mt-6 rounded-2xl border-2 border-amber-400/80 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 text-white shadow-xl overflow-hidden">
-        {/* ヘッダー */}
         <div className="bg-gradient-to-r from-amber-500 via-yellow-500 to-amber-600 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-slate-950">
           <div className="flex flex-wrap items-center gap-2 font-black tracking-wide">
             <Award className="w-6 h-6 text-slate-950" />
@@ -1715,7 +1683,6 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
 
         <div className="p-5 space-y-5">
-          {/* 100点満点の根拠 */}
           {feedback.scoreReason && (
             <div className="bg-white/10 border border-amber-400/30 rounded-xl p-3.5 text-xs sm:text-sm text-amber-100 leading-relaxed">
               <span className="font-bold text-amber-400 mr-1.5">★ 100点満点回答の根拠：</span>
@@ -1723,7 +1690,6 @@ function getOrCreateSheet(ss, name, headers) {
             </div>
           )}
 
-          {/* 4名の専門家ディスカッション */}
           <div>
             <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 mb-2.5 flex items-center gap-1.5">
               <MessageSquare className="w-4 h-4" /> 専門家4名の協議サマリー
@@ -1743,7 +1709,6 @@ function getOrCreateSheet(ss, name, headers) {
             </div>
           </div>
 
-          {/* 4観点の具体的アドバイス */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2">
             <div className="bg-blue-900/40 border border-blue-500/40 rounded-xl p-4">
               <div className="flex items-center gap-2 text-sky-300 font-bold text-sm mb-1.5">
@@ -1790,12 +1755,8 @@ function getOrCreateSheet(ss, name, headers) {
     );
   };
 
-  // ==========================================
-  // メインUIレイアウト（スタジアム風ネイビー×ゴールド）
-  // ==========================================
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 font-sans pb-24 md:pb-10">
-      {/* トースト通知 */}
       {toast && (
         <div
           className={`fixed top-4 right-4 z-50 flex items-center gap-2 px-4 py-3 rounded-xl shadow-2xl text-sm font-bold text-white transition-all ${
@@ -1807,7 +1768,6 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
       )}
 
-      {/* スタジアム風ヒーローヘッダー */}
       <header className="bg-gradient-to-r from-slate-950 via-blue-950 to-slate-900 text-white border-b-4 border-amber-500 shadow-lg">
         <div className="max-w-6xl mx-auto px-4 py-4 sm:py-5">
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
@@ -1822,7 +1782,6 @@ function getOrCreateSheet(ss, name, headers) {
               </h1>
             </div>
 
-            {/* 選手クイックステータスバッジ */}
             <div className="flex flex-wrap items-center gap-2 bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-3.5 py-2 text-xs">
               <div className="flex items-center gap-1.5 pr-2.5 border-r border-white/20">
                 <User className="w-4 h-4 text-amber-400" />
@@ -1871,7 +1830,6 @@ function getOrCreateSheet(ss, name, headers) {
             </div>
           </div>
 
-          {/* PC用トップナビゲーションタブ */}
           <nav className="hidden md:flex items-center gap-1.5 mt-4 pt-3 border-t border-white/10">
             {[
               { id: 'daily', label: '今日の自主練・日記', icon: Calendar },
@@ -1903,14 +1861,9 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
       </header>
 
-      {/* メインコンテンツ領域 */}
       <main className="max-w-6xl mx-auto px-4 py-6">
-        {/* ==============================================================
-            1. 今日の自主練・日記タブ
-           ============================================================== */}
         {activeTab === 'daily' && (
           <div className="space-y-6">
-            {/* 目標宣言バナー */}
             <div className="bg-gradient-to-r from-blue-950 to-slate-900 text-white rounded-2xl p-4 border-l-4 border-amber-400 shadow-sm flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
                 <Flame className="w-5 h-5 text-amber-400 shrink-0" />
@@ -1921,7 +1874,6 @@ function getOrCreateSheet(ss, name, headers) {
               </span>
             </div>
 
-            {/* 日付切り替え＆進捗バー */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-2">
                 <button
@@ -1971,7 +1923,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* 自主練メニュー記録カード一覧 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <div className="flex items-center justify-between mb-4">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
@@ -2066,7 +2017,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* 一言日記＆AIコーチフィードバック */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-3">
                 <BookOpen className="w-5 h-5 text-blue-900" />
@@ -2111,9 +2061,6 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            2. AIフォーム動画解析タブ
-           ============================================================== */}
         {activeTab === 'video' && (
           <div className="space-y-6">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
@@ -2298,9 +2245,6 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            3. メニュー設定・曜日表タブ
-           ============================================================== */}
         {activeTab === 'menu' && (
           <div className="space-y-6">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
@@ -2447,9 +2391,6 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            4. 自主練集計グラフタブ
-           ============================================================== */}
         {activeTab === 'stats' && (
           <div className="space-y-6">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
@@ -2510,9 +2451,6 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            5. 試合結果・成績表タブ
-           ============================================================== */}
         {activeTab === 'games' && (
           <div className="space-y-6">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
@@ -2787,12 +2725,8 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            6. 選手プロフィール・体格記録（生年月日・守備・身長体重推移）
-           ============================================================== */}
         {activeTab === 'profile' && (
           <div className="space-y-6">
-            {/* 基本プロフィール・複数守備選択 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-4">
                 <User className="w-5 h-5 text-blue-900" />
@@ -2866,7 +2800,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* 身長・体重記録 & 成長曲線グラフ */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
@@ -2928,12 +2861,8 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            6. AIエンジン（Gemini API）＆ Googleスプレッドシート連携
-           ============================================================== */}
         {activeTab === 'sheets' && (
           <div className="space-y-6">
-            {/* Gemini API リアルタイムAIコーチ設定カード */}
             <div className="bg-white rounded-2xl shadow-sm border-2 border-amber-400/80 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
@@ -3016,14 +2945,13 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* GASウェブアプリ自動同期設定 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-2">
                 <Link2 className="w-5 h-5 text-emerald-600" />
                 <span>Googleスプレッドシート自動連携（Google Apps Script）</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 mb-4 leading-relaxed">
-                Googleスプレッドシートに以下のスクリプトを設定してウェブアプリURLを登録すると、自主練記録・AIコーチコメント・試合結果・体格記録が自動でスプレッドシートのシートに追記されます。
+                Googleスプレッドシートに以下のスクリプトを設定してウェブアプリURLを登録すると、自主練記録・AIコーチコメント・試合結果・体格記録が自動でスプレッドシートのシートに追記され、親子2台のスマホ間でデータ同期ができます。
               </p>
 
               <div className="mb-5">
@@ -3072,7 +3000,6 @@ function getOrCreateSheet(ss, name, headers) {
                 )}
               </div>
 
-              {/* GASコードコピー欄 */}
               <div className="bg-slate-900 rounded-xl p-4 text-slate-100">
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-bold text-amber-400">
@@ -3093,7 +3020,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* CSVエクスポート & JSONバックアップ復元 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-4">
                 <Download className="w-5 h-5 text-blue-900" />
@@ -3139,7 +3065,6 @@ function getOrCreateSheet(ss, name, headers) {
         )}
       </main>
 
-      {/* スマホ用ボトムナビゲーションバー */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-slate-950 text-white border-t border-amber-500/40 z-40 px-1 py-1.5 shadow-2xl">
         <div className="grid grid-cols-7 gap-0.5">
           {[
