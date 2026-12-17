@@ -495,7 +495,7 @@ async function analyzeFormVideoWithCoaches({
   latestBody,
   menus,
   geminiApiKey,
-  geminiModel = 'gemini-2.5-flash',
+  geminiModel = 'gemini-3.8-flash',
 }) {
   const { age, grade } = calculateAgeAndGrade(profile.birthDate);
   const bmi = latestBody ? (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1) : '不明';
@@ -698,7 +698,7 @@ async function generateCoachAdvice({
   dailyLog,
   gameStats,
   geminiApiKey,
-  geminiModel = 'gemini-2.5-flash',
+  geminiModel = 'gemini-3.8-flash',
 }) {
   const { age, grade } = calculateAgeAndGrade(profile.birthDate);
   const bmi = latestBody ? (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1) : '不明';
@@ -887,7 +887,7 @@ export default function App() {
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-2.5-flash');
+  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.8-flash');
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
@@ -1384,16 +1384,18 @@ export default function App() {
   // タブ5: 試合結果記録
   const [gamePeriodFilter, setGamePeriodFilter] = useState('all');
   const [showGameForm, setShowGameForm] = useState(false);
-  const [newGame, setNewGame] = useState({
+
+  // 試合入力フォームの初期値を作成する関数
+  const createEmptyGameForm = () => ({
     date: getTodayStr(),
     location: '',
     opponent: '',
     result: '勝',
     myScore: 0,
     oppScore: 0,
-    pa: 3,
-    ab: 3,
-    hits: 1,
+    pa: 0,
+    ab: 0,
+    hits: 0,
     doubles: 0,
     triples: 0,
     hr: 0,
@@ -1409,6 +1411,8 @@ export default function App() {
     passedBalls: 0,
     memo: '',
   });
+
+  const [newGame, setNewGame] = useState(createEmptyGameForm);
 
   const filteredGames = useMemo(() => {
     const today = getTodayStr();
@@ -1443,6 +1447,7 @@ export default function App() {
     const created = { id: 'g_' + Date.now(), ...newGame };
     const nextGames = [created, ...games];
     setGames(nextGames);
+    setNewGame(createEmptyGameForm());
     setShowGameForm(false);
     showToast(`vs ${newGame.opponent} の試合結果を登録しました！`);
     if (gasUrl) {
@@ -2913,8 +2918,8 @@ function getOrCreateSheet(ss, name, headers) {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold bg-white"
                   >
+                    <option value="gemini-3.8-flash">gemini-3.8-flash（最新・おすすめ）</option>
                     <option value="gemini-2.5-flash">gemini-2.5-flash（高速・標準）</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro（高精度・深い分析）</option>
                     <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                   </select>
                 </div>
