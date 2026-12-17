@@ -1391,24 +1391,24 @@ export default function App() {
     location: '',
     opponent: '',
     result: '勝',
-    myScore: 0,
-    oppScore: 0,
-    pa: 0,
-    ab: 0,
-    hits: 0,
-    doubles: 0,
-    triples: 0,
-    hr: 0,
-    rbi: 0,
-    runs: 0,
-    bb: 0,
-    so: 0,
-    sac: 0,
-    sb: 0,
-    cs: 0,
-    catcherCs: 0,
-    catcherSbAllowed: 0,
-    passedBalls: 0,
+    myScore: '',
+    oppScore: '',
+    pa: '',
+    ab: '',
+    hits: '',
+    doubles: '',
+    triples: '',
+    hr: '',
+    rbi: '',
+    runs: '',
+    bb: '',
+    so: '',
+    sac: '',
+    sb: '',
+    cs: '',
+    catcherCs: '',
+    catcherSbAllowed: '',
+    passedBalls: '',
     memo: '',
   });
 
@@ -1444,7 +1444,28 @@ export default function App() {
       showToast('二塁打・三塁打・本塁打の合計が安打計を超えています', 'error');
       return;
     }
-    const created = { id: 'g_' + Date.now(), ...newGame };
+    const created = {
+      id: 'g_' + Date.now(),
+      ...newGame,
+      myScore: Number(newGame.myScore || 0),
+      oppScore: Number(newGame.oppScore || 0),
+      pa: Number(newGame.pa || 0),
+      ab: Number(newGame.ab || 0),
+      hits: Number(newGame.hits || 0),
+      doubles: Number(newGame.doubles || 0),
+      triples: Number(newGame.triples || 0),
+      hr: Number(newGame.hr || 0),
+      rbi: Number(newGame.rbi || 0),
+      runs: Number(newGame.runs || 0),
+      bb: Number(newGame.bb || 0),
+      so: Number(newGame.so || 0),
+      sac: Number(newGame.sac || 0),
+      sb: Number(newGame.sb || 0),
+      cs: Number(newGame.cs || 0),
+      catcherCs: Number(newGame.catcherCs || 0),
+      catcherSbAllowed: Number(newGame.catcherSbAllowed || 0),
+      passedBalls: Number(newGame.passedBalls || 0),
+    };
     const nextGames = [created, ...games];
     setGames(nextGames);
     setNewGame(createEmptyGameForm());
@@ -2600,8 +2621,9 @@ function getOrCreateSheet(ss, name, headers) {
                       <input
                         type="number"
                         min="0"
+                        placeholder="0"
                         value={newGame.myScore}
-                        onChange={(e) => setNewGame({ ...newGame, myScore: Number(e.target.value) })}
+                        onChange={(e) => setNewGame({ ...newGame, myScore: e.target.value === '' ? '' : String(Number(e.target.value)) })}
                         className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
                       />
                     </div>
@@ -2610,8 +2632,9 @@ function getOrCreateSheet(ss, name, headers) {
                       <input
                         type="number"
                         min="0"
+                        placeholder="0"
                         value={newGame.oppScore}
-                        onChange={(e) => setNewGame({ ...newGame, oppScore: Number(e.target.value) })}
+                        onChange={(e) => setNewGame({ ...newGame, oppScore: e.target.value === '' ? '' : String(Number(e.target.value)) })}
                         className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
                       />
                     </div>
@@ -2641,8 +2664,9 @@ function getOrCreateSheet(ss, name, headers) {
                       <input
                         type="number"
                         min="0"
+                        placeholder="0"
                         value={newGame[field.key]}
-                        onChange={(e) => setNewGame({ ...newGame, [field.key]: Number(e.target.value) })}
+                        onChange={(e) => setNewGame({ ...newGame, [field.key]: e.target.value === '' ? '' : String(Number(e.target.value)) })}
                         className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm font-bold"
                       />
                     </div>
