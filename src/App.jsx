@@ -1383,7 +1383,19 @@ export default function App() {
 
   // タブ5: 試合結果記録
   const [gamePeriodFilter, setGamePeriodFilter] = useState('all');
+  const [selectedGameMonth, setSelectedGameMonth] = useState(() => getTodayStr().slice(0, 7));
   const [showGameForm, setShowGameForm] = useState(false);
+
+  // 登録済み試合から月の一覧を抽出（新しい順）
+  const availableGameMonths = useMemo(() => {
+    const monthSet = new Set([getTodayStr().slice(0, 7)]);
+    games.forEach((g) => {
+      if (g.date && g.date.length >= 7) {
+        monthSet.add(g.date.slice(0, 7));
+      }
+    });
+    return Array.from(monthSet).sort((a, b) => b.localeCompare(a));
+  }, [games]);
 
   // 試合入力フォームの初期値を作成する関数
   const createEmptyGameForm = () => ({
@@ -1419,11 +1431,11 @@ export default function App() {
     return [...games]
       .filter((g) => {
         if (gamePeriodFilter === 'year') return g.date.startsWith(today.slice(0, 4));
-        if (gamePeriodFilter === 'month') return g.date.startsWith(today.slice(0, 7));
+        if (gamePeriodFilter === 'month') return g.date.startsWith(selectedGameMonth);
         return true;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [games, gamePeriodFilter]);
+  }, [games, gamePeriodFilter, selectedGameMonth]);
 
   const gameStats = useMemo(() => calculateGameStats(filteredGames), [filteredGames]);
 
@@ -2490,12 +2502,17 @@ function getOrCreateSheet(ss, name, headers) {
                     {[
                       { id: 'all', label: '通算' },
                       { id: 'year', label: '今年' },
-                      { id: 'month', label: '今月' },
+                      { id: 'month', label: '月別' },
                     ].map((f) => (
                       <button
                         key={f.id}
                         type="button"
-                        onClick={() => setGamePeriodFilter(f.id)}
+                        onClick={() => {
+                          setGamePeriodFilter(f.id);
+                          if (f.id === 'month' && !selectedGameMonth) {
+                            setSelectedGameMonth(getTodayStr().slice(0, 7));
+                          }
+                        }}
                         className={`px-3 py-1.5 rounded-lg text-xs font-black ${
                           gamePeriodFilter === f.id
                             ? 'bg-blue-950 text-amber-400'
@@ -2506,6 +2523,19 @@ function getOrCreateSheet(ss, name, headers) {
                       </button>
                     ))}
                   </div>
+                  {gamePeriodFilter === 'month' && (
+                    <select
+                      value={selectedGameMonth}
+                      onChange={(e) => setSelectedGameMonth(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-black text-slate-900 shadow-sm"
+                    >
+                      {availableGameMonths.map((ym) => (
+                        <option key={ym} value={ym}>
+                          {ym.replace('-', '年')}月
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     onClick={() => setShowGameForm(!showGameForm)}
