@@ -487,6 +487,66 @@ function fileToBase64(file) {
   });
 }
 
+// 動画から重要な連続写真（キーフレーム）を軽量JPEGで高速自動抽出する関数
+function extractKeyFramesFromVideo(file, frameCount = 6, maxWidth = 640, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = url;
+
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+    };
+
+    video.onloadedmetadata = async () => {
+      try {
+        const duration = video.duration;
+        if (!duration || !isFinite(duration)) {
+          cleanup();
+          return reject(new Error('動画の長さを取得できませんでした'));
+        }
+        const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+        const w = Math.max(1, Math.round(video.videoWidth * scale));
+        const h = Math.max(1, Math.round(video.videoHeight * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        const frames = [];
+
+        for (let i = 0; i < frameCount; i++) {
+          const targetTime = Math.min(
+            Math.max(0, duration - 0.05),
+            ((i + 0.5) / frameCount) * duration
+          );
+          await new Promise((resSeek) => {
+            video.onseeked = () => resSeek();
+            video.currentTime = targetTime;
+          });
+          ctx.drawImage(video, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          frames.push(dataUrl.split(',')[1]);
+        }
+
+        cleanup();
+        resolve(frames);
+      } catch (err) {
+        cleanup();
+        reject(err);
+      }
+    };
+
+    video.onerror = () => {
+      cleanup();
+      reject(new Error('動画の読み込みに失敗しました'));
+    };
+  });
+}
+
 async function analyzeFormVideoWithCoaches({
   videoFile,
   category,
@@ -572,20 +632,40 @@ async function analyzeFormVideoWithCoaches({
   if (geminiApiKey && geminiApiKey.trim()) {
     const cleanKey = geminiApiKey.trim();
     const parts = [];
+    let usedFastFrames = false;
 
     if (videoFile) {
       if (videoFile.size > 14 * 1024 * 1024) {
         throw new Error('動画ファイルが大きすぎます（14MB以下・約5〜12秒以内の短い動画を選択してください）');
       }
-      const base64Data = await fileToBase64(videoFile);
-      parts.push({
-        inlineData: {
-          mimeType: videoFile.type || 'video/mp4',
-          data: base64Data,
-        },
-      });
+      try {
+        // 動画から6枚の連続写真（軽量JPEG）を抽出して高速送信
+        const keyFrames = await extractKeyFramesFromVideo(videoFile, 6, 640, 0.72);
+        keyFrames.forEach((b64) => {
+          parts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: b64,
+            },
+          });
+        });
+        usedFastFrames = true;
+      } catch (e) {
+        // 抽出非対応環境では従来の動画丸ごと送信へフォールバック
+        const base64Data = await fileToBase64(videoFile);
+        parts.push({
+          inlineData: {
+            mimeType: videoFile.type || 'video/mp4',
+            data: base64Data,
+          },
+        });
+      }
     }
-    parts.push({ text: promptText });
+    parts.push({
+      text: usedFastFrames
+        ? `※添付の6枚の画像は動画から時系列順に自動抽出した連続キーフレーム（始動〜インパクト/リリース〜フォロースルー）です。\n\n${promptText}`
+        : promptText,
+    });
 
     const payload = {
       contents: [{ parts }],
@@ -608,7 +688,9 @@ async function analyzeFormVideoWithCoaches({
       return {
         ...parsed,
         sourceEngine: videoFile
-          ? `Gemini 映像マルチモーダル解析 (${geminiModel})`
+          ? usedFastFrames
+            ? `Gemini 高速連続フレーム解析 (${geminiModel})`
+            : `Gemini 映像マルチモーダル解析 (${geminiModel})`
           : `Gemini API テキストフォーム診断 (${geminiModel})`,
       };
     }
@@ -887,7 +969,13 @@ export default function App() {
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.8-flash');
+  const [geminiModel, setGeminiModel] = useState(() => {
+    const saved = localStorage.getItem('kaito_bb_gemini_model');
+    if (!saved || saved === 'gemini-3.8-flash' || saved === 'gemini-2.5-flash') {
+      return 'gemini-3.5-flash-lite';
+    }
+    return saved;
+  });
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
@@ -2972,8 +3060,8 @@ function getOrCreateSheet(ss, name, headers) {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold bg-white"
                   >
-                    <option value="gemini-3.8-flash">gemini-3.8-flash（最新・おすすめ）</option>
-                    <option value="gemini-2.5-flash">gemini-2.5-flash（高速・標準）</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（超高速・おすすめ）</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash（高精度・標準）</option>
                     <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                   </select>
                 </div>
