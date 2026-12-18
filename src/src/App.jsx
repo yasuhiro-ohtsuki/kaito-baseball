@@ -969,7 +969,13 @@ export default function App() {
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.5-flash-lite');
+  const [geminiModel, setGeminiModel] = useState(() => {
+    const saved = localStorage.getItem('kaito_bb_gemini_model');
+    if (!saved || saved === 'gemini-3.8-flash' || saved === 'gemini-2.5-flash') {
+      return 'gemini-3.5-flash-lite';
+    }
+    return saved;
+  });
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
