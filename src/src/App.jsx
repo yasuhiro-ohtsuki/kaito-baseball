@@ -969,7 +969,7 @@ export default function App() {
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.8-flash');
+  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.5-flash-lite');
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
@@ -3054,8 +3054,8 @@ function getOrCreateSheet(ss, name, headers) {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold bg-white"
                   >
-                    <option value="gemini-3.8-flash">gemini-3.8-flash（最新・おすすめ）</option>
-                    <option value="gemini-2.5-flash">gemini-2.5-flash（高速・標準）</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（超高速・おすすめ）</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash（高精度・標準）</option>
                     <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                   </select>
                 </div>
