@@ -487,6 +487,66 @@ function fileToBase64(file) {
   });
 }
 
+// 動画から重要な連続写真（キーフレーム）を軽量JPEGで高速自動抽出する関数
+function extractKeyFramesFromVideo(file, frameCount = 6, maxWidth = 640, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = url;
+
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+    };
+
+    video.onloadedmetadata = async () => {
+      try {
+        const duration = video.duration;
+        if (!duration || !isFinite(duration)) {
+          cleanup();
+          return reject(new Error('動画の長さを取得できませんでした'));
+        }
+        const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+        const w = Math.max(1, Math.round(video.videoWidth * scale));
+        const h = Math.max(1, Math.round(video.videoHeight * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        const frames = [];
+
+        for (let i = 0; i < frameCount; i++) {
+          const targetTime = Math.min(
+            Math.max(0, duration - 0.05),
+            ((i + 0.5) / frameCount) * duration
+          );
+          await new Promise((resSeek) => {
+            video.onseeked = () => resSeek();
+            video.currentTime = targetTime;
+          });
+          ctx.drawImage(video, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          frames.push(dataUrl.split(',')[1]);
+        }
+
+        cleanup();
+        resolve(frames);
+      } catch (err) {
+        cleanup();
+        reject(err);
+      }
+    };
+
+    video.onerror = () => {
+      cleanup();
+      reject(new Error('動画の読み込みに失敗しました'));
+    };
+  });
+}
+
 async function analyzeFormVideoWithCoaches({
   videoFile,
   category,
@@ -495,7 +555,7 @@ async function analyzeFormVideoWithCoaches({
   latestBody,
   menus,
   geminiApiKey,
-  geminiModel = 'gemini-2.5-flash',
+  geminiModel = 'gemini-3.8-flash',
 }) {
   const { age, grade } = calculateAgeAndGrade(profile.birthDate);
   const bmi = latestBody ? (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1) : '不明';
@@ -572,21 +632,40 @@ async function analyzeFormVideoWithCoaches({
   if (geminiApiKey && geminiApiKey.trim()) {
     const cleanKey = geminiApiKey.trim();
     const parts = [];
+    let usedFastFrames = false;
 
     if (videoFile) {
-      // Base64変換で約1.33倍に膨張するため、インライン上限20MBに収まるよう14MBでチェック
       if (videoFile.size > 14 * 1024 * 1024) {
         throw new Error('動画ファイルが大きすぎます（14MB以下・約5〜12秒以内の短い動画を選択してください）');
       }
-      const base64Data = await fileToBase64(videoFile);
-      parts.push({
-        inlineData: {
-          mimeType: videoFile.type || 'video/mp4',
-          data: base64Data,
-        },
-      });
+      try {
+        // 動画から6枚の連続写真（軽量JPEG）を抽出して高速送信
+        const keyFrames = await extractKeyFramesFromVideo(videoFile, 6, 640, 0.72);
+        keyFrames.forEach((b64) => {
+          parts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: b64,
+            },
+          });
+        });
+        usedFastFrames = true;
+      } catch (e) {
+        // 抽出非対応環境では従来の動画丸ごと送信へフォールバック
+        const base64Data = await fileToBase64(videoFile);
+        parts.push({
+          inlineData: {
+            mimeType: videoFile.type || 'video/mp4',
+            data: base64Data,
+          },
+        });
+      }
     }
-    parts.push({ text: promptText });
+    parts.push({
+      text: usedFastFrames
+        ? `※添付の6枚の画像は動画から時系列順に自動抽出した連続キーフレーム（始動〜インパクト/リリース〜フォロースルー）です。\n\n${promptText}`
+        : promptText,
+    });
 
     const payload = {
       contents: [{ parts }],
@@ -609,21 +688,22 @@ async function analyzeFormVideoWithCoaches({
       return {
         ...parsed,
         sourceEngine: videoFile
-          ? `Gemini 映像マルチモーダル解析 (${geminiModel})`
+          ? usedFastFrames
+            ? `Gemini 高速連続フレーム解析 (${geminiModel})`
+            : `Gemini 映像マルチモーダル解析 (${geminiModel})`
           : `Gemini API テキストフォーム診断 (${geminiModel})`,
       };
     }
     throw new Error('Gemini APIからの応答が空でした');
   }
 
-  // APIキー未設定時のローカル診断フォールバック
   const isCatcherThrow = category.includes('捕手');
   const isBatting = category.includes('バッティング');
   return {
     sourceEngine: 'ローカル診断モード（映像直接解析はGemini APIキー設定で有効化）',
     score: 100,
     formRating: 82,
-    scoreReason: `${profile.name}選手の体格（${latestBody?.height || 167}cm / ${latestBody?.weight || 58}kg）と${profile.positions.join('・')}の特性を踏まえ、${category}における運動連鎖と怪我予防の最適解を4名の専門家が導き出しました。（※実際の動画フレーム解析を行うには「AI・連携」タブでGemini APIキーを設定してください）`,
+    scoreReason: `${profile.name}選手の体格（${latestBody?.height || 167}cm / ${latestBody?.weight || 58}kg）と${profile.positions.join('・')}の特性を踏まえ、${category}における運動連鎖と怪我予防の最適解を4名の専門家が導き出しました。`,
     goodPoints: isBatting
       ? ['下半身主導でスイング始動しようとする意識が高く、強い打球を生む土台ができています。', 'フィニッシュまで振り切る姿勢が身についており、スイングスピードの向上が期待できます。']
       : isCatcherThrow
@@ -700,7 +780,7 @@ async function generateCoachAdvice({
   dailyLog,
   gameStats,
   geminiApiKey,
-  geminiModel = 'gemini-2.5-flash',
+  geminiModel = 'gemini-3.8-flash',
 }) {
   const { age, grade } = calculateAgeAndGrade(profile.birthDate);
   const bmi = latestBody ? (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1) : '不明';
@@ -798,7 +878,6 @@ async function generateCoachAdvice({
     }
   }
 
-  // ローカルスマート診断エンジン（APIキー未設定時・フォールバック用）
   const isCatcher = profile.positions.includes('捕手');
   const h = latestBody?.height || 167;
   const w = latestBody?.weight || 58;
@@ -850,10 +929,8 @@ async function generateCoachAdvice({
 // ==========================================
 
 export default function App() {
-  // ナビゲーションタブ状態
-  const [activeTab, setActiveTab] = useState('daily'); // 'daily' | 'video' | 'menu' | 'stats' | 'games' | 'profile' | 'sheets'
+  const [activeTab, setActiveTab] = useState('daily');
 
-  // 永続化データステート
   const [profile, setProfile] = useState(() => {
     const saved = localStorage.getItem('kaito_bb_profile');
     return saved ? JSON.parse(saved) : DEFAULT_PROFILE;
@@ -891,13 +968,11 @@ export default function App() {
 
   const [gasUrl, setGasUrl] = useState(() => localStorage.getItem('kaito_bb_gas_url') || '');
 
-  // Gemini API設定ステート
   const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('kaito_bb_gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-2.5-flash');
+  const [geminiModel, setGeminiModel] = useState(() => localStorage.getItem('kaito_bb_gemini_model') || 'gemini-3.8-flash');
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingApi, setIsTestingApi] = useState(false);
 
-  // 動画解析ステート（useEffectより先に宣言）
   const [videoCategory, setVideoCategory] = useState('バッティングフォーム');
   const [videoConcern, setVideoConcern] = useState('');
   const [selectedVideoFile, setSelectedVideoFile] = useState(null);
@@ -905,7 +980,6 @@ export default function App() {
   const [isAnalyzingVideo, setIsAnalyzingVideo] = useState(false);
   const [latestVideoResult, setLatestVideoResult] = useState(null);
 
-  // ローカルストレージ同期
   useEffect(() => localStorage.setItem('kaito_bb_profile', JSON.stringify(profile)), [profile]);
   useEffect(() => localStorage.setItem('kaito_bb_body_logs', JSON.stringify(bodyLogs)), [bodyLogs]);
   useEffect(() => localStorage.setItem('kaito_bb_menus', JSON.stringify(menus)), [menus]);
@@ -917,7 +991,6 @@ export default function App() {
   useEffect(() => localStorage.setItem('kaito_bb_gemini_key', geminiApiKey), [geminiApiKey]);
   useEffect(() => localStorage.setItem('kaito_bb_gemini_model', geminiModel), [geminiModel]);
 
-  // 動画プレビューObjectURLのクリーンアップ
   useEffect(() => {
     return () => {
       if (videoPreviewUrl) {
@@ -926,7 +999,6 @@ export default function App() {
     };
   }, [videoPreviewUrl]);
 
-  // Gemini API接続テスト
   const handleTestGeminiConnection = async () => {
     if (!geminiApiKey.trim()) {
       showToast('Gemini APIキーを入力してください', 'error');
@@ -954,14 +1026,12 @@ export default function App() {
     }
   };
 
-  // 通知トースト（alert不使用）
   const [toast, setToast] = useState(null);
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
     setTimeout(() => setToast(null), 3500);
   };
 
-  // GAS自動同期ヘルパー
   const syncToGoogleSheets = async (syncType, payloadData) => {
     if (!gasUrl) return;
     try {
@@ -977,77 +1047,167 @@ export default function App() {
     }
   };
 
-  // 最新体格・年齢計算
-  const latestBody = useMemo(() => {
-    if (!bodyLogs.length) return { height: 167.0, weight: 58.0, date: getTodayStr() };
-    return [...bodyLogs].sort((a, b) => b.date.localeCompare(a.date))[0];
-  }, [bodyLogs]);
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(() => localStorage.getItem('kaito_bb_last_synced') || '');
+
+  const pushFullStateToCloud = async (overrideState = {}) => {
+    if (!gasUrl) return;
+    const fullState = {
+      profile: overrideState.profile ?? profile,
+      bodyLogs: overrideState.bodyLogs ?? bodyLogs,
+      menus: overrideState.menus ?? menus,
+      weeklySchedule: overrideState.weeklySchedule ?? weeklySchedule,
+      practiceLogs: overrideState.practiceLogs ?? practiceLogs,
+      games: overrideState.games ?? games,
+      videoAnalyses: overrideState.videoAnalyses ?? videoAnalyses,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await fetch(gasUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'full_sync_push', timestamp: new Date().toISOString(), data: fullState }),
+      });
+      const nowLabel = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+      setLastSyncedAt(nowLabel);
+      localStorage.setItem('kaito_bb_last_synced', nowLabel);
+    } catch (e) {
+      // silent
+    }
+  };
+
+  const pullFullStateFromCloud = async (silent = false) => {
+    if (!gasUrl) {
+      if (!silent) showToast('「連携」タブでGASウェブアプリURLを設定してください', 'error');
+      return;
+    }
+    setIsCloudSyncing(true);
+    try {
+      const separator = gasUrl.includes('?') ? '&' : '?';
+      const res = await fetch(`${gasUrl}${separator}action=pull&t=${Date.now()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (json.status === 'success' && json.data) {
+        const d = json.data;
+        if (d.profile) setProfile(d.profile);
+        if (d.bodyLogs) setBodyLogs(d.bodyLogs);
+        if (d.menus) setMenus(d.menus);
+        if (d.weeklySchedule) setWeeklySchedule(d.weeklySchedule);
+        if (d.practiceLogs) setPracticeLogs(d.practiceLogs);
+        if (d.games) setGames(d.games);
+        if (d.videoAnalyses) setVideoAnalyses(d.videoAnalyses);
+        const nowLabel = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+        setLastSyncedAt(nowLabel);
+        localStorage.setItem('kaito_bb_last_synced', nowLabel);
+        if (!silent) showToast('最新の野球データをクラウドから読み込みました！');
+      } else if (!silent) {
+        showToast(json.message || 'クラウドにまだデータがありません（先に海登くん側で保存してください）', 'error');
+      }
+    } catch (err) {
+      if (!silent) showToast('同期エラー：GASを「新しいデプロイ」で更新したか確認してください', 'error');
+    } finally {
+      setIsCloudSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (gasUrl && gasUrl.trim()) {
+      pullFullStateFromCloud(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const { age, grade } = useMemo(() => calculateAgeAndGrade(profile.birthDate), [profile.birthDate]);
-  const bmi = useMemo(() => {
-    if (!latestBody?.height || !latestBody?.weight) return '-';
-    return (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1);
-  }, [latestBody]);
+  const latestBody = useMemo(() => {
+    if (!bodyLogs || bodyLogs.length === 0) return { height: 167.2, weight: 58.0, date: getTodayStr() };
+    return [...bodyLogs].sort((a, b) => b.date.localeCompare(a.date))[0];
+  }, [bodyLogs]);
+  const bmi = useMemo(
+    () => (latestBody.weight / Math.pow(latestBody.height / 100, 2)).toFixed(1),
+    [latestBody]
+  );
 
-  // ==========================================
-  // タブ1: 毎日の自主練記録 & 一言日記 + AIコーチ
-  // ==========================================
+  // タブ1: 今日の自主練・日記
   const [selectedDate, setSelectedDate] = useState(getTodayStr());
   const [isAiLoading, setIsAiLoading] = useState(false);
 
   const selectedDayKey = useMemo(() => {
     const d = new Date(selectedDate + 'T00:00:00');
-    const keys = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-    return keys[d.getDay()];
+    const idx = d.getDay();
+    return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][idx];
   }, [selectedDate]);
 
   const currentLog = useMemo(() => {
-    return practiceLogs[selectedDate] || { date: selectedDate, records: {}, diary: '', aiFeedback: null };
+    return (
+      practiceLogs[selectedDate] || {
+        date: selectedDate,
+        records: {},
+        diary: '',
+        aiFeedback: null,
+      }
+    );
   }, [practiceLogs, selectedDate]);
 
-  const scheduledMenuIdsForDay = weeklySchedule[selectedDayKey] || [];
-  const activeMenusForDay = useMemo(() => {
-    const recordedIds = Object.keys(currentLog.records || {});
-    const combinedIds = Array.from(new Set([...scheduledMenuIdsForDay, ...recordedIds]));
-    return combinedIds.map((id) => menus.find((m) => m.id === id)).filter(Boolean);
-  }, [scheduledMenuIdsForDay, currentLog.records, menus]);
+  const scheduledMenuIdsToday = weeklySchedule[selectedDayKey] || [];
+  const todayTargetMenus = useMemo(() => {
+    const scheduled = menus.filter((m) => scheduledMenuIdsToday.includes(m.id));
+    const others = menus.filter((m) => !scheduledMenuIdsToday.includes(m.id));
+    return [...scheduled, ...others];
+  }, [menus, scheduledMenuIdsToday]);
 
-  const dailyAchievementRate = useMemo(() => {
-    if (activeMenusForDay.length === 0) return 0;
-    let totalRatio = 0;
-    activeMenusForDay.forEach((m) => {
-      const done = Number(currentLog.records?.[m.id] || 0);
-      const target = Number(m.dailyTarget || 1);
-      totalRatio += Math.min(1, done / target);
-    });
-    return Math.round((totalRatio / activeMenusForDay.length) * 100);
-  }, [activeMenusForDay, currentLog.records]);
-
-  const handleUpdateRecord = (menuId, value) => {
-    const numVal = Math.max(0, Number(value));
-    setPracticeLogs((prev) => ({
-      ...prev,
-      [selectedDate]: {
-        ...currentLog,
-        date: selectedDate,
-        records: {
-          ...(currentLog.records || {}),
-          [menuId]: numVal,
-        },
+  const handleUpdateRecordCount = (menuId, nextVal) => {
+    const clamped = Math.max(0, Number(nextVal) || 0);
+    const updatedLog = {
+      ...currentLog,
+      date: selectedDate,
+      records: {
+        ...(currentLog.records || {}),
+        [menuId]: clamped,
       },
-    }));
+    };
+    const nextPracticeLogs = {
+      ...practiceLogs,
+      [selectedDate]: updatedLog,
+    };
+    setPracticeLogs(nextPracticeLogs);
+    if (gasUrl) {
+      pushFullStateToCloud({ practiceLogs: nextPracticeLogs });
+    }
   };
 
   const handleUpdateDiary = (text) => {
-    setPracticeLogs((prev) => ({
-      ...prev,
-      [selectedDate]: {
-        ...currentLog,
-        date: selectedDate,
-        diary: text,
-      },
-    }));
+    const updatedLog = {
+      ...currentLog,
+      date: selectedDate,
+      diary: text,
+    };
+    const nextPracticeLogs = {
+      ...practiceLogs,
+      [selectedDate]: updatedLog,
+    };
+    setPracticeLogs(nextPracticeLogs);
   };
+
+  const handleSaveDailyLogManual = () => {
+    showToast(`${selectedDate} の自主練記録と日記を保存しました！`);
+    if (gasUrl) {
+      syncToGoogleSheets('practice_log', { ...currentLog, date: selectedDate, menus });
+      pushFullStateToCloud();
+    }
+  };
+
+  const todayProgressPct = useMemo(() => {
+    const targets = menus.filter((m) => scheduledMenuIdsToday.includes(m.id));
+    if (targets.length === 0) return 0;
+    let sumRatio = 0;
+    targets.forEach((m) => {
+      const done = Number(currentLog.records?.[m.id] || 0);
+      const target = Math.max(1, Number(m.dailyTarget || 1));
+      sumRatio += Math.min(1, done / target);
+    });
+    return Math.round((sumRatio / targets.length) * 100);
+  }, [menus, scheduledMenuIdsToday, currentLog]);
 
   const handleRunDailyAiCoach = async () => {
     setIsAiLoading(true);
@@ -1069,10 +1229,11 @@ export default function App() {
         date: selectedDate,
         aiFeedback: feedback,
       };
-      setPracticeLogs((prev) => ({
-        ...prev,
+      const nextPracticeLogs = {
+        ...practiceLogs,
         [selectedDate]: updatedLog,
-      }));
+      };
+      setPracticeLogs(nextPracticeLogs);
       showToast(
         geminiApiKey.trim()
           ? `リアルタイムGemini AI（${geminiModel}）のコーチ会議が完了しました！`
@@ -1080,132 +1241,32 @@ export default function App() {
       );
       if (gasUrl) {
         syncToGoogleSheets('practice_log', { ...updatedLog, menus });
+        pushFullStateToCloud({ practiceLogs: nextPracticeLogs });
       }
     } catch (err) {
-      showToast(`AIコーチ通信エラー（ローカル診断に切替）: ${err.message}`, 'error');
-      const fallback = await generateCoachAdvice({
-        mode: 'daily_review',
-        profile,
-        latestBody,
-        menus,
-        weeklySchedule,
-        dailyLog: currentLog,
-        geminiApiKey: '',
-      });
-      setPracticeLogs((prev) => ({
-        ...prev,
-        [selectedDate]: { ...currentLog, date: selectedDate, aiFeedback: fallback },
-      }));
+      showToast(`AIコーチエラー: ${err.message}`, 'error');
     } finally {
       setIsAiLoading(false);
     }
   };
 
-  // ==========================================
-  // タブ2: 自主練メニュー設定 & 曜日別スケジュール
-  // ==========================================
-  const [newMenu, setNewMenu] = useState({ name: '', category: '打撃', unit: '回', dailyTarget: 50 });
-  const [menuAiDiagnosis, setMenuAiDiagnosis] = useState(null);
-  const [isMenuAiLoading, setIsMenuAiLoading] = useState(false);
-
-  const handleAddMenu = (e) => {
-    e.preventDefault();
-    if (!newMenu.name.trim()) return;
-    const id = 'm_' + Date.now();
-    setMenus((prev) => [...prev, { id, ...newMenu, dailyTarget: Number(newMenu.dailyTarget) || 1 }]);
-    setNewMenu({ name: '', category: '打撃', unit: '回', dailyTarget: 50 });
-    showToast(`練習メニュー「${newMenu.name}」を追加しました！`);
-  };
-
-  const handleDeleteMenu = (id) => {
-    setMenus((prev) => prev.filter((m) => m.id !== id));
-    setWeeklySchedule((prev) => {
-      const next = { ...prev };
-      Object.keys(next).forEach((day) => {
-        next[day] = next[day].filter((mId) => mId !== id);
-      });
-      return next;
-    });
-    showToast('練習メニューを削除しました');
-  };
-
-  const toggleDayMenu = (dayKey, menuId) => {
-    setWeeklySchedule((prev) => {
-      const list = prev[dayKey] || [];
-      const exists = list.includes(menuId);
-      return {
-        ...prev,
-        [dayKey]: exists ? list.filter((id) => id !== menuId) : [...list, menuId],
-      };
-    });
-  };
-
-  const handleDiagnoseMenuPlan = async () => {
-    setIsMenuAiLoading(true);
-    try {
-      const overallStats = calculateGameStats(games);
-      const res = await generateCoachAdvice({
-        mode: 'menu_plan',
-        profile,
-        latestBody,
-        menus,
-        weeklySchedule,
-        gameStats: overallStats,
-        geminiApiKey,
-        geminiModel,
-      });
-      setMenuAiDiagnosis(res);
-      showToast(
-        geminiApiKey.trim()
-          ? `リアルタイムGemini AI（${geminiModel}）が体格・守備・成績を分析しました！`
-          : 'AIコーチ陣が体格・守備位置を分析し、最適プランを提案しました！'
-      );
-    } catch (err) {
-      showToast(`AI診断エラー（ローカル診断を表示）: ${err.message}`, 'error');
-      const fallback = await generateCoachAdvice({
-        mode: 'menu_plan',
-        profile,
-        latestBody,
-        menus,
-        weeklySchedule,
-        geminiApiKey: '',
-      });
-      setMenuAiDiagnosis(fallback);
-    } finally {
-      setIsMenuAiLoading(false);
-    }
-  };
-
-  const applyRecommendedSchedule = () => {
-    if (!menuAiDiagnosis?.recommendedWeeklyIds) return;
-    const validIds = new Set(menus.map((m) => m.id));
-    const cleaned = {};
-    DAYS_OF_WEEK.forEach(({ key }) => {
-      const arr = menuAiDiagnosis.recommendedWeeklyIds[key] || [];
-      cleaned[key] = arr.filter((id) => validIds.has(id));
-    });
-    setWeeklySchedule(cleaned);
-    showToast('AIコーチ推奨の曜日別メニューを反映しました！');
-  };
-
-  // ==========================================
-  // タブ2.5: AIフォーム動画解析（バッティング・捕手送球・スローイング）
-  // ==========================================
-  const handleVideoFileChange = (e) => {
+  // タブ2: AIフォーム動画解析
+  const handleSelectVideoFile = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 14 * 1024 * 1024) {
+      showToast('動画サイズは14MB以下（約5〜12秒以内）にしてください', 'error');
+      return;
+    }
     if (videoPreviewUrl) {
       URL.revokeObjectURL(videoPreviewUrl);
     }
     setSelectedVideoFile(file);
     setVideoPreviewUrl(URL.createObjectURL(file));
+    showToast(`動画「${file.name}」を読み込みました`);
   };
 
   const handleRunVideoAnalysis = async () => {
-    if (!selectedVideoFile && !videoConcern.trim()) {
-      showToast('動画ファイルを選択するか、フォームの相談内容を入力してください', 'error');
-      return;
-    }
     setIsAnalyzingVideo(true);
     try {
       const result = await analyzeFormVideoWithCoaches({
@@ -1218,30 +1279,20 @@ export default function App() {
         geminiApiKey,
         geminiModel,
       });
-      const record = {
-        id: 'v_' + Date.now(),
+      const entry = {
+        id: 'va_' + Date.now(),
         date: getTodayStr(),
-        timestamp: new Date().toLocaleString('ja-JP'),
         category: videoCategory,
-        fileName: selectedVideoFile ? selectedVideoFile.name : 'テキストフォーム相談',
+        fileName: selectedVideoFile ? selectedVideoFile.name : 'テキスト相談',
         concern: videoConcern,
-        analysis: result,
+        result,
       };
-      setLatestVideoResult(record);
-      setVideoAnalyses((prev) => [record, ...prev]);
-      showToast(
-        geminiApiKey.trim() && selectedVideoFile
-          ? 'Gemini AIが動画映像を解析し、4人のコーチ会議レポートを作成しました！'
-          : '4人のAIコーチによるフォーム診断レポートが完成しました！'
-      );
+      const nextAnalyses = [entry, ...videoAnalyses];
+      setVideoAnalyses(nextAnalyses);
+      setLatestVideoResult(entry);
+      showToast('4人のAIコーチによるフォーム解析レポートが完成しました！');
       if (gasUrl) {
-        syncToGoogleSheets('practice_log', {
-          date: getTodayStr(),
-          records: {},
-          diary: `【AIフォーム動画診断：${videoCategory}】${videoConcern || selectedVideoFile?.name || ''}`,
-          aiFeedback: { score: 100, skill: result.skill },
-          menus,
-        });
+        pushFullStateToCloud({ videoAnalyses: nextAnalyses });
       }
     } catch (err) {
       showToast(`フォーム解析エラー: ${err.message}`, 'error');
@@ -1251,17 +1302,107 @@ export default function App() {
   };
 
   const handleDeleteVideoAnalysis = (id) => {
-    setVideoAnalyses((prev) => prev.filter((item) => item.id !== id));
+    const nextAnalyses = videoAnalyses.filter((item) => item.id !== id);
+    setVideoAnalyses(nextAnalyses);
     if (latestVideoResult?.id === id) {
       setLatestVideoResult(null);
     }
     showToast('フォーム診断履歴を削除しました');
+    if (gasUrl) {
+      pushFullStateToCloud({ videoAnalyses: nextAnalyses });
+    }
   };
 
-  // ==========================================
-  // タブ3: 集計ダッシュボード（週・月・年・累計）
-  // ==========================================
-  const [summaryPeriod, setSummaryPeriod] = useState('week'); // 'week' | 'month' | 'year' | 'all'
+  // タブ3: メニュー設定＆曜日スケジュール
+  const [newMenuForm, setNewMenuForm] = useState({
+    name: '',
+    category: '打撃',
+    unit: '本',
+    dailyTarget: 100,
+  });
+  const [isMenuAiLoading, setIsMenuAiLoading] = useState(false);
+  const [menuAiFeedback, setMenuAiFeedback] = useState(null);
+
+  const handleAddMenu = (e) => {
+    e.preventDefault();
+    if (!newMenuForm.name.trim()) {
+      showToast('メニュー名を入力してください', 'error');
+      return;
+    }
+    const created = {
+      id: 'm_' + Date.now(),
+      name: newMenuForm.name.trim(),
+      category: newMenuForm.category,
+      unit: newMenuForm.unit.trim() || '回',
+      dailyTarget: Math.max(1, Number(newMenuForm.dailyTarget) || 10),
+    };
+    const nextMenus = [...menus, created];
+    setMenus(nextMenus);
+    setNewMenuForm({ name: '', category: '打撃', unit: '本', dailyTarget: 100 });
+    showToast(`練習メニュー「${created.name}」を追加しました！`);
+    if (gasUrl) pushFullStateToCloud({ menus: nextMenus });
+  };
+
+  const handleDeleteMenu = (menuId) => {
+    const nextMenus = menus.filter((m) => m.id !== menuId);
+    const nextWeekly = {};
+    DAYS_OF_WEEK.forEach((d) => {
+      nextWeekly[d.key] = (weeklySchedule[d.key] || []).filter((id) => id !== menuId);
+    });
+    setMenus(nextMenus);
+    setWeeklySchedule(nextWeekly);
+    showToast('メニューを削除しました');
+    if (gasUrl) pushFullStateToCloud({ menus: nextMenus, weeklySchedule: nextWeekly });
+  };
+
+  const toggleMenuInDay = (dayKey, menuId) => {
+    const currentIds = weeklySchedule[dayKey] || [];
+    const exists = currentIds.includes(menuId);
+    const nextIds = exists ? currentIds.filter((id) => id !== menuId) : [...currentIds, menuId];
+    const nextWeekly = { ...weeklySchedule, [dayKey]: nextIds };
+    setWeeklySchedule(nextWeekly);
+    if (gasUrl) pushFullStateToCloud({ weeklySchedule: nextWeekly });
+  };
+
+  const handleRunMenuAiCoach = async () => {
+    setIsMenuAiLoading(true);
+    try {
+      const overallStats = calculateGameStats(games);
+      const feedback = await generateCoachAdvice({
+        mode: 'menu_plan',
+        profile,
+        latestBody,
+        menus,
+        weeklySchedule,
+        dailyLog: currentLog,
+        gameStats: overallStats,
+        geminiApiKey,
+        geminiModel,
+      });
+      setMenuAiFeedback(feedback);
+      showToast('4人のAIコーチによる週間メニュー診断が完了しました！');
+    } catch (err) {
+      showToast(`メニュー診断エラー: ${err.message}`, 'error');
+    } finally {
+      setIsMenuAiLoading(false);
+    }
+  };
+
+  const applyRecommendedSchedule = () => {
+    if (!menuAiFeedback?.recommendedWeeklyIds) return;
+    const validIds = new Set(menus.map((m) => m.id));
+    const sanitized = {};
+    DAYS_OF_WEEK.forEach((d) => {
+      const arr = menuAiFeedback.recommendedWeeklyIds[d.key] || [];
+      sanitized[d.key] = arr.filter((id) => validIds.has(id));
+    });
+    setWeeklySchedule(sanitized);
+    showToast('AIコーチ推奨の曜日別メニュー表に反映しました！');
+    if (gasUrl) pushFullStateToCloud({ weeklySchedule: sanitized });
+  };
+
+  // タブ4: 集計ダッシュボード
+  const [summaryPeriod, setSummaryPeriod] = useState('week');
 
   const aggregatedPracticeStats = useMemo(() => {
     const now = new Date();
@@ -1322,47 +1463,61 @@ export default function App() {
     return days;
   }, [practiceLogs, menus]);
 
-  // ==========================================
-  // タブ4: 試合結果記録 & 成績自動計算（捕手・打撃特化）
-  // ==========================================
-  const [gamePeriodFilter, setGamePeriodFilter] = useState('all'); // 'all' | 'year' | 'month'
+  // タブ5: 試合結果記録
+  const [gamePeriodFilter, setGamePeriodFilter] = useState('all');
+  const [selectedGameMonth, setSelectedGameMonth] = useState(() => getTodayStr().slice(0, 7));
   const [showGameForm, setShowGameForm] = useState(false);
-  const [newGame, setNewGame] = useState({
+
+  // 登録済み試合から月の一覧を抽出（新しい順）
+  const availableGameMonths = useMemo(() => {
+    const monthSet = new Set([getTodayStr().slice(0, 7)]);
+    games.forEach((g) => {
+      if (g.date && g.date.length >= 7) {
+        monthSet.add(g.date.slice(0, 7));
+      }
+    });
+    return Array.from(monthSet).sort((a, b) => b.localeCompare(a));
+  }, [games]);
+
+  // 試合入力フォームの初期値を作成する関数
+  const createEmptyGameForm = () => ({
     date: getTodayStr(),
     location: '',
     opponent: '',
     result: '勝',
-    myScore: 0,
-    oppScore: 0,
-    pa: 3,
-    ab: 3,
-    hits: 1,
-    doubles: 0,
-    triples: 0,
-    hr: 0,
-    rbi: 0,
-    runs: 0,
-    bb: 0,
-    so: 0,
-    sac: 0,
-    sb: 0,
-    cs: 0,
-    catcherCs: 0,
-    catcherSbAllowed: 0,
-    passedBalls: 0,
+    myScore: '',
+    oppScore: '',
+    pa: '',
+    ab: '',
+    hits: '',
+    doubles: '',
+    triples: '',
+    hr: '',
+    rbi: '',
+    runs: '',
+    bb: '',
+    so: '',
+    sac: '',
+    sb: '',
+    cs: '',
+    catcherCs: '',
+    catcherSbAllowed: '',
+    passedBalls: '',
     memo: '',
   });
+
+  const [newGame, setNewGame] = useState(createEmptyGameForm);
 
   const filteredGames = useMemo(() => {
     const today = getTodayStr();
     return [...games]
       .filter((g) => {
         if (gamePeriodFilter === 'year') return g.date.startsWith(today.slice(0, 4));
-        if (gamePeriodFilter === 'month') return g.date.startsWith(today.slice(0, 7));
+        if (gamePeriodFilter === 'month') return g.date.startsWith(selectedGameMonth);
         return true;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [games, gamePeriodFilter]);
+  }, [games, gamePeriodFilter, selectedGameMonth]);
 
   const gameStats = useMemo(() => calculateGameStats(filteredGames), [filteredGames]);
 
@@ -1383,23 +1538,47 @@ export default function App() {
       showToast('二塁打・三塁打・本塁打の合計が安打計を超えています', 'error');
       return;
     }
-    const created = { id: 'g_' + Date.now(), ...newGame };
-    setGames((prev) => [created, ...prev]);
+    const created = {
+      id: 'g_' + Date.now(),
+      ...newGame,
+      myScore: Number(newGame.myScore || 0),
+      oppScore: Number(newGame.oppScore || 0),
+      pa: Number(newGame.pa || 0),
+      ab: Number(newGame.ab || 0),
+      hits: Number(newGame.hits || 0),
+      doubles: Number(newGame.doubles || 0),
+      triples: Number(newGame.triples || 0),
+      hr: Number(newGame.hr || 0),
+      rbi: Number(newGame.rbi || 0),
+      runs: Number(newGame.runs || 0),
+      bb: Number(newGame.bb || 0),
+      so: Number(newGame.so || 0),
+      sac: Number(newGame.sac || 0),
+      sb: Number(newGame.sb || 0),
+      cs: Number(newGame.cs || 0),
+      catcherCs: Number(newGame.catcherCs || 0),
+      catcherSbAllowed: Number(newGame.catcherSbAllowed || 0),
+      passedBalls: Number(newGame.passedBalls || 0),
+    };
+    const nextGames = [created, ...games];
+    setGames(nextGames);
+    setNewGame(createEmptyGameForm());
     setShowGameForm(false);
     showToast(`vs ${newGame.opponent} の試合結果を登録しました！`);
     if (gasUrl) {
       syncToGoogleSheets('game_result', created);
+      pushFullStateToCloud({ games: nextGames });
     }
   };
 
   const handleDeleteGame = (id) => {
-    setGames((prev) => prev.filter((g) => g.id !== id));
+    const nextGames = games.filter((g) => g.id !== id);
+    setGames(nextGames);
     showToast('試合記録を削除しました');
+    if (gasUrl) pushFullStateToCloud({ games: nextGames });
   };
 
-  // ==========================================
-  // タブ5: プロフィール・体格記録
-  // ==========================================
+  // タブ6: プロフィール・体格記録
   const [newBody, setNewBody] = useState({
     date: getTodayStr(),
     height: latestBody.height,
@@ -1428,31 +1607,56 @@ export default function App() {
     const w = Number(newBody.weight);
     if (!h || !w) return;
     const entry = { id: 'b_' + Date.now(), date: newBody.date, height: h, weight: w };
-    setBodyLogs((prev) => [...prev.filter((b) => b.date !== newBody.date), entry].sort((a, b) => a.date.localeCompare(b.date)));
+    const nextBodyLogs = [...bodyLogs.filter((b) => b.date !== newBody.date), entry].sort((a, b) => a.date.localeCompare(b.date));
+    setBodyLogs(nextBodyLogs);
     showToast(`体格記録（${h}cm / ${w}kg）を保存しました！`);
     if (gasUrl) {
       syncToGoogleSheets('body_log', entry);
+      pushFullStateToCloud({ bodyLogs: nextBodyLogs });
     }
   };
 
-  // ==========================================
-  // タブ6: スプレッドシート連携（GAS & CSV）
-  // ==========================================
+  // タブ7: スプレッドシート連携（GAS & CSV）
   const [copiedGas, setCopiedGas] = useState(false);
 
   const gasScriptCode = `/**
- * 海登のベースボール・ラボ - Googleスプレッドシート自動連携スクリプト (GAS)
+ * 海登のベースボール・ラボ - Googleスプレッドシート自動連携＆親子クラウド同期スクリプト (GAS)
  * 1. Googleスプレッドシートを新規作成し、「拡張機能」>「Apps Script」を開く
  * 2. このコードを貼り付けて保存し、「デプロイ」>「新しいデプロイ」
  * 3. 種類：「ウェブアプリ」、アクセスできるユーザー：「全員」にしてデプロイ
- * 4. 発行されたウェブアプリURLをアプリの連携設定欄に貼り付ければ完了！
+ * 4. 発行されたウェブアプリURLを【海登くんのスマホ】と【お父様のスマホ】の両方の連携設定欄に貼り付ければ完了！
  */
+function doGet(e) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName('CloudSync');
+    if (!sheet || sheet.getLastRow() < 2) {
+      return ContentService.createTextOutput(JSON.stringify({ status: 'empty', message: 'クラウドにまだデータがありません' })).setMimeType(ContentService.MimeType.JSON);
+    }
+    var jsonStr = sheet.getRange(2, 2).getValue();
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'success',
+      updatedAt: sheet.getRange(2, 1).getValue(),
+      data: JSON.parse(jsonStr)
+    })).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: err.toString() })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
 function doPost(e) {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var payload = JSON.parse(e.postData.contents);
     var type = payload.type;
     var data = payload.data;
+
+    if (type === 'full_sync_push') {
+      var syncSheet = getOrCreateSheet(ss, 'CloudSync', ['最終更新日時', '最新アプリデータJSON']);
+      syncSheet.getRange(2, 1).setValue(payload.timestamp || new Date().toISOString());
+      syncSheet.getRange(2, 2).setValue(JSON.stringify(data));
+      return ContentService.createTextOutput(JSON.stringify({ status: 'success' })).setMimeType(ContentService.MimeType.JSON);
+    }
 
     if (type === 'practice_log') {
       var sheet = getOrCreateSheet(ss, '自主練記録', ['送信日時', '日付', 'メニュー詳細', '一言日記', 'AIコーチ評価点', 'AIアドバイス要約']);
@@ -1510,7 +1714,7 @@ function getOrCreateSheet(ss, name, headers) {
   };
 
   const handleExportCsv = (target) => {
-    let csvContent = '\uFEFF'; // Excel/スプレッドシート文字化け防止BOM
+    let csvContent = '\uFEFF';
     let filename = 'kaito_baseball_export.csv';
 
     if (target === 'practice') {
@@ -1577,14 +1781,11 @@ function getOrCreateSheet(ss, name, headers) {
     reader.readAsText(file);
   };
 
-  // ==========================================
   // 共通コンポーネント: AIコーチ会議結果カード
-  // ==========================================
   const AiCoachPanel = ({ feedback, showApplyButton = false }) => {
     if (!feedback) return null;
     return (
       <div className="mt-6 rounded-2xl border-2 border-amber-400/80 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 text-white shadow-xl overflow-hidden">
-        {/* ヘッダー */}
         <div className="bg-gradient-to-r from-amber-500 via-yellow-500 to-amber-600 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 text-slate-950">
           <div className="flex flex-wrap items-center gap-2 font-black tracking-wide">
             <Award className="w-6 h-6 text-slate-950" />
@@ -1602,7 +1803,6 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
 
         <div className="p-5 space-y-5">
-          {/* 100点満点の根拠 */}
           {feedback.scoreReason && (
             <div className="bg-white/10 border border-amber-400/30 rounded-xl p-3.5 text-xs sm:text-sm text-amber-100 leading-relaxed">
               <span className="font-bold text-amber-400 mr-1.5">★ 100点満点回答の根拠：</span>
@@ -1610,7 +1810,6 @@ function getOrCreateSheet(ss, name, headers) {
             </div>
           )}
 
-          {/* 4名の専門家ディスカッション */}
           <div>
             <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 mb-2.5 flex items-center gap-1.5">
               <MessageSquare className="w-4 h-4" /> 専門家4名の協議サマリー
@@ -1630,7 +1829,6 @@ function getOrCreateSheet(ss, name, headers) {
             </div>
           </div>
 
-          {/* 4観点の具体的アドバイス */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2">
             <div className="bg-blue-900/40 border border-blue-500/40 rounded-xl p-4">
               <div className="flex items-center gap-2 text-sky-300 font-bold text-sm mb-1.5">
@@ -1677,12 +1875,8 @@ function getOrCreateSheet(ss, name, headers) {
     );
   };
 
-  // ==========================================
-  // メインUIレイアウト（スタジアム風ネイビー×ゴールド）
-  // ==========================================
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 font-sans pb-24 md:pb-10">
-      {/* トースト通知 */}
       {toast && (
         <div
           className={`fixed top-4 right-4 z-50 flex items-center gap-2 px-4 py-3 rounded-xl shadow-2xl text-sm font-bold text-white transition-all ${
@@ -1694,7 +1888,6 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
       )}
 
-      {/* スタジアム風ヒーローヘッダー */}
       <header className="bg-gradient-to-r from-slate-950 via-blue-950 to-slate-900 text-white border-b-4 border-amber-500 shadow-lg">
         <div className="max-w-6xl mx-auto px-4 py-4 sm:py-5">
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
@@ -1709,7 +1902,6 @@ function getOrCreateSheet(ss, name, headers) {
               </h1>
             </div>
 
-            {/* 選手クイックステータスバッジ */}
             <div className="flex flex-wrap items-center gap-2 bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-3.5 py-2 text-xs">
               <div className="flex items-center gap-1.5 pr-2.5 border-r border-white/20">
                 <User className="w-4 h-4 text-amber-400" />
@@ -1743,17 +1935,28 @@ function getOrCreateSheet(ss, name, headers) {
                   {geminiApiKey.trim() ? `AIコーチ: Geminiリアルタイム稼働中` : 'AIコーチ: ローカル診断モード'}
                 </span>
               </button>
+              {gasUrl.trim() && (
+                <button
+                  type="button"
+                  onClick={() => pullFullStateFromCloud(false)}
+                  disabled={isCloudSyncing}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-black bg-sky-500/25 border border-sky-400 text-sky-200 hover:bg-sky-500/35 transition"
+                  title="スプレッドシートから海登くんの最新データを読み込む"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCloudSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isCloudSyncing ? '同期中...' : `最新データ読込${lastSyncedAt ? `(${lastSyncedAt})` : ''}`}</span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* PC・タブレット用ナビゲーションバー */}
-          <nav className="hidden md:flex flex-wrap items-center gap-1.5 mt-4 pt-3 border-t border-white/10">
+          <nav className="hidden md:flex items-center gap-1.5 mt-4 pt-3 border-t border-white/10">
             {[
               { id: 'daily', label: '今日の自主練・日記', icon: Calendar },
               { id: 'video', label: 'AIフォーム動画解析', icon: Video },
               { id: 'menu', label: 'メニュー設定・曜日表', icon: ClipboardList },
-              { id: 'stats', label: '集計レポート（週/月/年）', icon: BarChart3 },
-              { id: 'games', label: '試合結果・捕手/打撃成績', icon: Trophy },
+              { id: 'stats', label: '自主練集計グラフ', icon: BarChart3 },
+              { id: 'games', label: '試合結果・成績表', icon: Trophy },
               { id: 'profile', label: '選手プロフィール・体格', icon: User },
               { id: 'sheets', label: 'AI・スプレッドシート連携', icon: Link2 },
             ].map((tab) => {
@@ -1763,10 +1966,10 @@ function getOrCreateSheet(ss, name, headers) {
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition ${
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black transition ${
                     active
-                      ? 'bg-gradient-to-r from-amber-400 to-yellow-500 text-slate-950 shadow-md'
-                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                      ? 'bg-amber-400 text-slate-950 shadow'
+                      : 'text-slate-200 hover:bg-white/10'
                   }`}
                 >
                   <Icon className="w-4 h-4" />
@@ -1778,502 +1981,378 @@ function getOrCreateSheet(ss, name, headers) {
         </div>
       </header>
 
-      {/* メインコンテンツ領域 */}
       <main className="max-w-6xl mx-auto px-4 py-6">
-        {/* ==============================================================
-            1. 今日の自主練記録 & 一言日記
-           ============================================================== */}
         {activeTab === 'daily' && (
           <div className="space-y-6">
-            {/* 日付セレクター & 達成率サマリー */}
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="bg-gradient-to-r from-blue-950 to-slate-900 text-white rounded-2xl p-4 border-l-4 border-amber-400 shadow-sm flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
+                <Flame className="w-5 h-5 text-amber-400 shrink-0" />
+                <span>目標：{profile.targetGoal}</span>
+              </div>
+              <span className="text-xs font-bold text-amber-300">
+                本日の推奨メニュー達成率：{todayProgressPct}%
+              </span>
+            </div>
+
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => {
                     const d = new Date(selectedDate + 'T00:00:00');
                     d.setDate(d.getDate() - 1);
                     setSelectedDate(d.toISOString().split('T')[0]);
                   }}
-                  className="p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
-                  aria-label="前日"
+                  className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
                 >
                   <ChevronLeft className="w-5 h-5" />
                 </button>
-                <div className="flex items-center gap-2 bg-slate-50 border border-slate-300 rounded-xl px-3 py-2">
-                  <Calendar className="w-5 h-5 text-blue-900" />
-                  <input
-                    type="date"
-                    value={selectedDate}
-                    onChange={(e) => setSelectedDate(e.target.value)}
-                    className="bg-transparent font-bold text-slate-900 text-sm sm:text-base focus:outline-none"
-                  />
-                  <span className="text-xs font-extrabold px-2 py-0.5 rounded bg-blue-900 text-white">
-                    {DAYS_OF_WEEK.find((d) => d.key === selectedDayKey)?.full}
-                  </span>
-                </div>
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => setSelectedDate(e.target.value)}
+                  className="rounded-xl border border-slate-300 px-3 py-2 font-black text-slate-900 text-sm"
+                />
                 <button
+                  type="button"
                   onClick={() => {
                     const d = new Date(selectedDate + 'T00:00:00');
                     d.setDate(d.getDate() + 1);
                     setSelectedDate(d.toISOString().split('T')[0]);
                   }}
-                  className="p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
-                  aria-label="翌日"
+                  className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
                 >
                   <ChevronRight className="w-5 h-5" />
                 </button>
-                {selectedDate !== getTodayStr() && (
-                  <button
-                    onClick={() => setSelectedDate(getTodayStr())}
-                    className="text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 px-3 py-2 rounded-xl transition"
-                  >
-                    今日へ戻る
-                  </button>
-                )}
+                <span className="text-xs font-black bg-blue-100 text-blue-950 px-2.5 py-1 rounded-lg">
+                  {DAYS_OF_WEEK.find((d) => d.key === selectedDayKey)?.full}
+                </span>
               </div>
 
-              {/* 達成率バー */}
               <div className="flex-1 max-w-md">
-                <div className="flex items-center justify-between text-xs font-bold mb-1">
-                  <span className="text-slate-600">本日の自主練メニュー達成率</span>
-                  <span className="text-blue-950 text-base font-black">{dailyAchievementRate}%</span>
+                <div className="flex justify-between text-xs font-bold text-slate-600 mb-1">
+                  <span>今日の推奨メニュー達成率</span>
+                  <span className="text-blue-950 font-black">{todayProgressPct}%</span>
                 </div>
                 <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-blue-800 via-blue-600 to-amber-500 transition-all duration-500"
-                    style={{ width: `${dailyAchievementRate}%` }}
+                    className="h-full bg-gradient-to-r from-blue-900 to-amber-500 transition-all duration-300"
+                    style={{ width: `${todayProgressPct}%` }}
                   />
                 </div>
               </div>
             </div>
 
-            {/* 曜日別メニュー実践入力カード */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="flex items-center justify-between mb-4">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                  <Flame className="w-5 h-5 text-amber-500" />
-                  <span>{DAYS_OF_WEEK.find((d) => d.key === selectedDayKey)?.full}の自主練メニュー記録</span>
+                  <CheckCircle2 className="w-5 h-5 text-blue-900" />
+                  <span>自主練メニュー実施記録</span>
                 </h2>
                 <button
+                  type="button"
                   onClick={() => setActiveTab('menu')}
-                  className="text-xs font-bold text-blue-800 hover:underline flex items-center gap-1"
+                  className="text-xs font-bold text-blue-900 hover:underline flex items-center gap-1"
                 >
-                  <Edit3 className="w-3.5 h-3.5" /> 曜日メニューを編集
+                  <Edit3 className="w-3.5 h-3.5" /> メニュー編集
                 </button>
               </div>
 
-              {activeMenusForDay.length === 0 ? (
-                <div className="text-center py-8 bg-slate-50 rounded-xl border border-dashed border-slate-300">
-                  <p className="text-sm text-slate-600 mb-3">この曜日に設定されている練習メニューがありません。</p>
-                  <button
-                    onClick={() => setActiveTab('menu')}
-                    className="bg-blue-900 text-white text-xs font-bold px-4 py-2 rounded-xl"
-                  >
-                    メニュー設定・曜日表へ移動
-                  </button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {activeMenusForDay.map((m) => {
-                    const currentVal = Number(currentLog.records?.[m.id] || 0);
-                    const isDone = currentVal >= m.dailyTarget;
-                    const step = m.dailyTarget >= 100 ? 10 : m.dailyTarget >= 20 ? 5 : 1;
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {todayTargetMenus.map((menu) => {
+                  const val = Number(currentLog.records?.[menu.id] || 0);
+                  const isTodayRecommended = scheduledMenuIdsToday.includes(menu.id);
+                  const step = menu.dailyTarget >= 100 ? 10 : menu.dailyTarget >= 20 ? 5 : 1;
+                  const achieved = val >= menu.dailyTarget;
 
-                    return (
-                      <div
-                        key={m.id}
-                        className={`rounded-xl border-2 p-4 transition ${
-                          isDone
-                            ? 'border-emerald-500 bg-emerald-50/40'
-                            : 'border-slate-200 bg-slate-50/50'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2 mb-2">
-                          <div>
-                            <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-amber-400 mb-1">
-                              {m.category}
+                  return (
+                    <div
+                      key={menu.id}
+                      className={`rounded-xl border-2 p-3.5 transition ${
+                        achieved
+                          ? 'border-emerald-500 bg-emerald-50/40'
+                          : isTodayRecommended
+                          ? 'border-blue-900/30 bg-blue-50/20'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2 mb-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                            <span className="text-[11px] font-black px-2 py-0.5 rounded bg-slate-800 text-white">
+                              {menu.category}
                             </span>
-                            <h3 className="font-bold text-slate-900 text-sm sm:text-base">{m.name}</h3>
+                            {isTodayRecommended && (
+                              <span className="text-[11px] font-black px-2 py-0.5 rounded bg-amber-400 text-slate-950">
+                                今日の曜日メニュー
+                              </span>
+                            )}
+                            {achieved && (
+                              <span className="text-[11px] font-black px-2 py-0.5 rounded bg-emerald-600 text-white">
+                                目標達成！
+                              </span>
+                            )}
                           </div>
-                          {isDone && (
-                            <span className="flex items-center gap-1 text-xs font-black text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full shrink-0">
-                              <CheckCircle2 className="w-4 h-4" /> 達成!
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2 mt-3">
-                          <div className="text-xs text-slate-500 font-semibold">
-                            目標: <span className="text-slate-900 font-bold">{m.dailyTarget}</span> {m.unit}
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateRecord(m.id, Math.max(0, currentVal - step))}
-                              className="w-9 h-9 rounded-lg bg-white border border-slate-300 font-bold text-slate-700 hover:bg-slate-100 active:scale-95"
-                            >
-                              -{step}
-                            </button>
-                            <div className="flex items-center bg-white border border-slate-300 rounded-lg px-2 py-1">
-                              <input
-                                type="number"
-                                min="0"
-                                value={currentVal}
-                                onChange={(e) => handleUpdateRecord(m.id, e.target.value)}
-                                className="w-16 text-right font-black text-base text-blue-950 focus:outline-none"
-                              />
-                              <span className="text-xs font-bold text-slate-500 ml-1">{m.unit}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateRecord(m.id, currentVal + step)}
-                              className="w-9 h-9 rounded-lg bg-blue-900 text-white font-bold hover:bg-blue-800 active:scale-95"
-                            >
-                              +{step}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleUpdateRecord(m.id, m.dailyTarget)}
-                              className="px-2.5 h-9 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black active:scale-95"
-                              title="目標回数をワンタップ入力"
-                            >
-                              目標達成
-                            </button>
+                          <div className="font-bold text-sm text-slate-900">{menu.name}</div>
+                          <div className="text-xs text-slate-500">
+                            1日目標：{menu.dailyTarget} {menu.unit}
                           </div>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
 
-              {/* 曜日外メニューの追加記録オプション */}
-              <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-500">別のメニューも追加記録：</span>
-                <select
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      handleUpdateRecord(e.target.value, 0);
-                      e.target.value = '';
-                    }
-                  }}
-                  defaultValue=""
-                  className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-semibold text-slate-700"
-                >
-                  <option value="" disabled>＋ 登録済みメニューから選択...</option>
-                  {menus
-                    .filter((m) => !activeMenusForDay.some((am) => am.id === m.id))
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}（目標 {m.dailyTarget}{m.unit}）
-                      </option>
-                    ))}
-                </select>
+                      <div className="flex items-center justify-end gap-1.5 mt-2">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateRecordCount(menu.id, val - step)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 font-black text-xs text-slate-800"
+                        >
+                          -{step}
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          value={val}
+                          onChange={(e) => handleUpdateRecordCount(menu.id, e.target.value)}
+                          className="w-20 text-center rounded-lg border border-slate-300 py-1.5 font-black text-sm text-slate-900"
+                        />
+                        <span className="text-xs font-bold text-slate-600 mr-1">{menu.unit}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateRecordCount(menu.id, val + step)}
+                          className="px-2.5 py-1.5 rounded-lg bg-blue-950 hover:bg-blue-900 font-black text-xs text-amber-400"
+                        >
+                          +{step}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateRecordCount(menu.id, menu.dailyTarget)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 font-black text-xs text-slate-950"
+                        >
+                          達成
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
-            {/* 一言日記 & AIコーチ会議呼び出し */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-3">
                 <BookOpen className="w-5 h-5 text-blue-900" />
-                <span>今日の一言日記（調子・気づき・課題メモ）</span>
+                <span>今日の野球ノート（一言日記・気づき）</span>
               </h2>
               <textarea
                 rows={3}
                 value={currentLog.diary || ''}
                 onChange={(e) => handleUpdateDiary(e.target.value)}
-                placeholder="例：素振りでトップの位置を深くしたらヘッドが走るようになった。捕手のキャッチングもミットが流れず止められた！"
-                className="w-full rounded-xl border border-slate-300 p-3.5 text-sm text-slate-900 focus:ring-2 focus:ring-blue-900 focus:border-blue-900 outline-none"
+                placeholder="例：素振りで軸足のタメを意識したら振り抜きが鋭くなった！捕手の二塁送球の握り替えも意識した。"
+                className="w-full rounded-xl border border-slate-300 p-3.5 text-sm text-slate-900 mb-4 focus:ring-2 focus:ring-blue-900 outline-none"
               />
-
-              <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <p className="text-xs text-slate-500">
-                  ※記録と日記を入力してボタンを押すと、4人のAIコーチ陣が協議して100点満点のフィードバックを返します。
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <button
+                  type="button"
+                  onClick={handleSaveDailyLogManual}
+                  className="bg-slate-800 hover:bg-slate-700 text-white font-bold text-sm px-5 py-3 rounded-xl transition"
+                >
+                  記録・日記を保存する
+                </button>
+                <button
+                  type="button"
                   onClick={handleRunDailyAiCoach}
                   disabled={isAiLoading}
-                  className="flex items-center justify-center gap-2 bg-gradient-to-r from-blue-950 via-blue-900 to-slate-900 hover:from-blue-900 hover:to-slate-800 text-amber-400 border-2 border-amber-400 font-black px-6 py-3 rounded-xl shadow-lg transition transform active:scale-95 disabled:opacity-60"
+                  className="flex items-center gap-2 bg-gradient-to-r from-blue-950 via-blue-900 to-slate-900 hover:opacity-95 text-amber-400 font-black text-sm px-6 py-3 rounded-xl shadow-lg transition disabled:opacity-60"
                 >
                   {isAiLoading ? (
-                    <>
-                      <RefreshCw className="w-5 h-5 animate-spin" />
-                      <span>4名のAIコーチが緊急ミーティング中...</span>
-                    </>
+                    <RefreshCw className="w-5 h-5 animate-spin" />
                   ) : (
-                    <>
-                      <Sparkles className="w-5 h-5" />
-                      <span>記録を保存してAIコーチのコメントをもらう</span>
-                    </>
+                    <Sparkles className="w-5 h-5" />
                   )}
+                  <span>
+                    {isAiLoading
+                      ? '4人のAIコーチが協議中...'
+                      : '記録を保存して4人のAIコーチから指導を受ける'}
+                  </span>
                 </button>
               </div>
 
-              {/* AIコーチのフィードバック表示 */}
               <AiCoachPanel feedback={currentLog.aiFeedback} />
             </div>
           </div>
         )}
 
-        {/* ==============================================================
-            1.5 AIフォーム動画解析（バッティング・捕手送球・スローイング）
-           ============================================================== */}
         {activeTab === 'video' && (
           <div className="space-y-6">
-            {/* アップロード＆診断リクエストカード */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                <div>
-                  <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                    <Video className="w-5 h-5 text-blue-900" />
-                    <span>AIフォーム動画解析（バッティング・捕手送球・スローイング）</span>
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    スマホで撮影した練習動画をアップロードすると、4人のAIコーチ陣がフォームを解析して100点満点の改善指導を行います。
-                  </p>
-                </div>
-                {!geminiApiKey.trim() && (
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                  <Film className="w-5 h-5 text-blue-900" />
+                  <span>AIフォーム動画解析（バッティング・捕手送球・スローイング）</span>
+                </h2>
+                <span className="text-xs font-bold bg-amber-100 text-amber-900 px-3 py-1 rounded-full">
+                  ※動画目安：5〜12秒（14MB以下）
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm text-slate-600 mb-5">
+                スマホで撮影した練習動画をアップロードすると、4人のAIコーチ（全国中学指導者・プロ野球指導者・理学療法士・大学教授）がフォームの良かった点・改善点・おすすめドリルを診断します。
+              </p>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
+                {[
+                  'バッティングフォーム',
+                  '捕手・二塁送球＆ブロッキング',
+                  'スローイング・キャッチボール',
+                ].map((cat) => (
                   <button
+                    key={cat}
                     type="button"
-                    onClick={() => setActiveTab('sheets')}
-                    className="text-xs font-black bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 px-3 py-1.5 rounded-xl flex items-center gap-1.5 transition"
+                    onClick={() => setVideoCategory(cat)}
+                    className={`p-3.5 rounded-xl border-2 text-left font-black text-sm transition flex items-center justify-between ${
+                      videoCategory === cat
+                        ? 'border-blue-950 bg-blue-950 text-amber-400 shadow'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
                   >
-                    <Key className="w-3.5 h-3.5" />
-                    <span>映像を直接AIに解析させるにはAPIキーを設定</span>
+                    <span>{cat}</span>
+                    <Target className="w-4 h-4 shrink-0" />
                   </button>
-                )}
+                ))}
               </div>
 
-              {/* カテゴリー選択 */}
-              <div className="mb-4">
-                <label className="block text-xs font-bold text-slate-700 mb-2">
-                  1. 解析するフォームの種類を選択
-                </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {[
-                    {
-                      id: 'バッティングフォーム',
-                      desc: '素振り・ティー打撃・フリー打撃のスイング軌道と下半身連動',
-                    },
-                    {
-                      id: '捕手・二塁送球＆ブロッキング',
-                      desc: 'キャッチングからの握り替え・ステップワーク・送球フォーム',
-                    },
-                    {
-                      id: 'スローイング・キャッチボール',
-                      desc: '肩肘に負担の少ないトップの位置・リリース・体重移動',
-                    },
-                  ].map((cat) => {
-                    const active = videoCategory === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setVideoCategory(cat.id)}
-                        className={`text-left p-3.5 rounded-xl border-2 transition ${
-                          active
-                            ? 'border-blue-900 bg-blue-950 text-white shadow'
-                            : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800'
-                        }`}
-                      >
-                        <div className={`font-black text-sm ${active ? 'text-amber-400' : 'text-slate-900'}`}>
-                          {cat.id}
-                        </div>
-                        <div className={`text-[11px] mt-1 leading-snug ${active ? 'text-slate-300' : 'text-slate-500'}`}>
-                          {cat.desc}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* 動画ファイル選択エリア */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-2">
-                    2. フォーム動画を選択（目安：5〜12秒・14MB以下のMP4/MOV）
-                  </label>
-                  <label className="flex flex-col items-center justify-center border-2 border-dashed border-blue-900/40 hover:border-blue-900 bg-blue-50/40 hover:bg-blue-50 rounded-2xl p-6 cursor-pointer transition text-center">
-                    <Film className="w-9 h-9 text-blue-900 mb-2" />
-                    <span className="text-sm font-black text-blue-950">
-                      {selectedVideoFile ? selectedVideoFile.name : 'タップして動画ファイルを選択（または撮影）'}
-                    </span>
-                    <span className="text-[11px] text-slate-500 mt-1">
-                      {selectedVideoFile
-                        ? `ファイルサイズ: ${(selectedVideoFile.size / (1024 * 1024)).toFixed(2)} MB`
-                        : '真横または斜め前からの撮影が最も正確に解析できます'}
-                    </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                <div className="border-2 border-dashed border-slate-300 rounded-xl p-4 bg-slate-50 flex flex-col items-center justify-center text-center">
+                  <Video className="w-8 h-8 text-blue-900 mb-2" />
+                  <label className="cursor-pointer bg-blue-950 hover:bg-blue-900 text-amber-400 font-black text-xs px-4 py-2.5 rounded-xl shadow transition">
+                    <span>スマホ・PCから動画を選択</span>
                     <input
                       type="file"
                       accept="video/*"
-                      onChange={handleVideoFileChange}
+                      onChange={handleSelectVideoFile}
                       className="hidden"
                     />
                   </label>
-
+                  <p className="text-xs text-slate-500 mt-2">
+                    {selectedVideoFile
+                      ? `選択中：${selectedVideoFile.name}（${(selectedVideoFile.size / 1024 / 1024).toFixed(1)}MB）`
+                      : '動画なしでも相談テキストのみでフォーム診断できます'}
+                  </p>
                   {videoPreviewUrl && (
-                    <div className="mt-3 rounded-xl overflow-hidden bg-slate-950 border border-slate-300">
-                      <video
-                        src={videoPreviewUrl}
-                        controls
-                        playsInline
-                        className="w-full max-h-64 object-contain mx-auto"
-                      />
-                    </div>
+                    <video
+                      src={videoPreviewUrl}
+                      controls
+                      playsInline
+                      className="mt-3 w-full max-h-56 rounded-lg bg-black"
+                    />
                   )}
                 </div>
 
-                {/* 気になっているポイント入力 */}
                 <div className="flex flex-col justify-between">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-2">
-                      3. コーチに特に見てほしい点・悩み（任意）
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      気になっている点・コーチに聞きたいこと
                     </label>
                     <textarea
                       rows={5}
                       value={videoConcern}
                       onChange={(e) => setVideoConcern(e.target.value)}
-                      placeholder="例：インパクトでドアスイングになっていないか見てほしいです。／キャッチャーの二塁送球でボールがシュート回転して右に逸れる原因を知りたいです。"
-                      className="w-full rounded-xl border border-slate-300 p-3.5 text-sm text-slate-900 focus:ring-2 focus:ring-blue-900 outline-none"
+                      placeholder="例：外角の球に対して体が開きやすいのを直したい。捕手の二塁送球で握り替えからリリースまでをもっと速くしたい。"
+                      className="w-full rounded-xl border border-slate-300 p-3 text-sm text-slate-900 focus:ring-2 focus:ring-blue-900 outline-none"
                     />
-                    <div className="mt-2 bg-slate-50 border border-slate-200 rounded-xl p-3 text-[11px] text-slate-600 space-y-1">
-                      <div className="font-bold text-slate-800 flex items-center gap-1">
-                        <Target className="w-3.5 h-3.5 text-blue-900" /> 撮影のワンポイントアドバイス
-                      </div>
-                      <p>・バッティング：ピッチャー側（正面斜め）または背中側真横から1〜2スイング撮影</p>
-                      <p>・捕手送球：一塁側または三塁側の真横から、捕球〜ステップ〜リリースまで撮影</p>
-                    </div>
                   </div>
-
                   <button
                     type="button"
                     onClick={handleRunVideoAnalysis}
                     disabled={isAnalyzingVideo}
-                    className="mt-4 w-full flex items-center justify-center gap-2 bg-gradient-to-r from-blue-950 via-blue-900 to-slate-900 hover:from-blue-900 hover:to-slate-800 text-amber-400 border-2 border-amber-400 font-black py-3.5 px-6 rounded-xl shadow-lg transition transform active:scale-95 disabled:opacity-60"
+                    className="mt-3 w-full flex items-center justify-center gap-2 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black text-sm py-3.5 rounded-xl shadow-lg transition disabled:opacity-60"
                   >
                     {isAnalyzingVideo ? (
-                      <>
-                        <RefreshCw className="w-5 h-5 animate-spin" />
-                        <span>4人のAIコーチが映像フレームを徹底解析中...</span>
-                      </>
+                      <RefreshCw className="w-5 h-5 animate-spin" />
                     ) : (
-                      <>
-                        <Play className="w-5 h-5 fill-amber-400" />
-                        <span>4人のAIコーチにフォーム診断を依頼する</span>
-                      </>
+                      <Play className="w-5 h-5" />
                     )}
+                    <span>
+                      {isAnalyzingVideo
+                        ? 'AIコーチ陣がフォーム映像を解析中...'
+                        : '4人のAIコーチにフォーム診断してもらう'}
+                    </span>
                   </button>
                 </div>
               </div>
 
-              {/* 最新フォーム診断結果詳細カード */}
               {latestVideoResult && (
-                <div className="mt-6 pt-6 border-t-2 border-slate-200">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                    <div className="flex items-center gap-2">
-                      <span className="bg-blue-950 text-amber-400 text-xs font-black px-3 py-1 rounded-lg">
-                        {latestVideoResult.category}
-                      </span>
-                      <span className="text-xs font-bold text-slate-500">
-                        解析日時: {latestVideoResult.timestamp}（{latestVideoResult.fileName}）
-                      </span>
-                    </div>
-                    <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 font-black text-xs sm:text-sm px-3.5 py-1 rounded-full">
-                      現在のフォーム完成度：{latestVideoResult.analysis.formRating || 85} / 100点
-                    </div>
+                <div className="mt-6 pt-6 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <h3 className="text-base font-black text-slate-900">
+                      診断結果：{latestVideoResult.category}（{latestVideoResult.date}）
+                    </h3>
+                    <span className="bg-blue-950 text-amber-400 font-black text-xs px-3 py-1 rounded-full">
+                      現在のフォーム完成度：{latestVideoResult.result.formRating}点
+                    </span>
                   </div>
 
-                  {/* 良い点・改善ポイント・修正ドリル 3カラム */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-2">
-                    <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4">
-                      <h4 className="font-black text-emerald-900 text-sm mb-2 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" /> 動画の素晴らしい点
-                      </h4>
-                      <ul className="space-y-2 text-xs sm:text-sm text-slate-800">
-                        {(latestVideoResult.analysis.goodPoints || []).map((pt, i) => (
-                          <li key={i} className="flex items-start gap-1.5">
-                            <span className="text-emerald-600 font-black">◎</span>
-                            <span>{pt}</span>
-                          </li>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 mb-2">
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4">
+                      <div className="font-black text-emerald-900 text-xs mb-2">★ 動画の素晴らしい点</div>
+                      <ul className="space-y-1.5 text-xs text-slate-800 list-disc pl-4">
+                        {(latestVideoResult.result.goodPoints || []).map((pt, i) => (
+                          <li key={i}>{pt}</li>
                         ))}
                       </ul>
                     </div>
-
-                    <div className="bg-amber-50/80 border border-amber-300 rounded-2xl p-4">
-                      <h4 className="font-black text-amber-950 text-sm mb-2 flex items-center gap-1.5">
-                        <AlertCircle className="w-4 h-4 text-amber-600" /> 最優先の改善ポイント
-                      </h4>
-                      <ul className="space-y-2 text-xs sm:text-sm text-slate-800">
-                        {(latestVideoResult.analysis.improvementPoints || []).map((pt, i) => (
-                          <li key={i} className="flex items-start gap-1.5">
-                            <span className="text-amber-600 font-black">▲</span>
-                            <span>{pt}</span>
-                          </li>
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
+                      <div className="font-black text-amber-900 text-xs mb-2">▲ 最優先の改善ポイント</div>
+                      <ul className="space-y-1.5 text-xs text-slate-800 list-disc pl-4">
+                        {(latestVideoResult.result.improvementPoints || []).map((pt, i) => (
+                          <li key={i}>{pt}</li>
                         ))}
                       </ul>
                     </div>
-
-                    <div className="bg-blue-50/80 border border-blue-200 rounded-2xl p-4">
-                      <h4 className="font-black text-blue-950 text-sm mb-2 flex items-center gap-1.5">
-                        <Dumbbell className="w-4 h-4 text-blue-800" /> 明日からできる修正ドリル
-                      </h4>
-                      <ul className="space-y-2 text-xs sm:text-sm text-slate-800">
-                        {(latestVideoResult.analysis.recommendedDrills || []).map((dr, i) => (
-                          <li key={i} className="flex items-start gap-1.5">
-                            <span className="text-blue-800 font-black">★</span>
-                            <span>{dr}</span>
-                          </li>
+                    <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
+                      <div className="font-black text-blue-950 text-xs mb-2">● 明日からできる修正ドリル</div>
+                      <ul className="space-y-1.5 text-xs text-slate-800 list-disc pl-4">
+                        {(latestVideoResult.result.recommendedDrills || []).map((pt, i) => (
+                          <li key={i}>{pt}</li>
                         ))}
                       </ul>
                     </div>
                   </div>
 
-                  {/* 4人のAIコーチ会議統合レポート */}
-                  <AiCoachPanel feedback={latestVideoResult.analysis} />
+                  <AiCoachPanel feedback={latestVideoResult.result} />
                 </div>
               )}
             </div>
 
-            {/* 過去のフォーム診断履歴一覧 */}
             {videoAnalyses.length > 0 && (
               <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-                <h3 className="font-black text-slate-900 text-base mb-3 flex items-center gap-2">
+                <h3 className="text-base font-black text-slate-900 flex items-center gap-2 mb-3">
                   <History className="w-5 h-5 text-blue-900" />
-                  <span>過去のAIフォーム診断履歴（{videoAnalyses.length}件）</span>
+                  <span>過去のフォーム診断履歴（{videoAnalyses.length}件）</span>
                 </h3>
                 <div className="space-y-2.5">
                   {videoAnalyses.map((item) => (
                     <div
                       key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl border border-slate-200 hover:bg-slate-50"
+                      className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-slate-200 bg-slate-50"
                     >
-                      <div className="space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-black bg-blue-950 text-amber-400 px-2.5 py-0.5 rounded">
-                            {item.category}
-                          </span>
-                          <span className="text-xs font-bold text-slate-500">{item.timestamp}</span>
-                          <span className="text-xs font-semibold text-slate-700">({item.fileName})</span>
-                        </div>
-                        {item.concern && (
-                          <p className="text-xs text-slate-600 line-clamp-1">相談：{item.concern}</p>
-                        )}
+                      <div>
+                        <span className="text-xs font-bold text-slate-500 mr-2">{item.date}</span>
+                        <span className="text-xs font-black bg-blue-950 text-amber-400 px-2 py-0.5 rounded mr-2">
+                          {item.category}
+                        </span>
+                        <span className="text-xs font-bold text-slate-800">{item.fileName}</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setLatestVideoResult(item)}
-                          className="text-xs font-black bg-blue-900 hover:bg-blue-800 text-white px-3 py-1.5 rounded-lg transition"
+                          className="text-xs font-black bg-white border border-slate-300 px-3 py-1.5 rounded-lg hover:bg-slate-100"
                         >
-                          診断レポートを表示
+                          結果を見る
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDeleteVideoAnalysis(item.id)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg"
-                          title="履歴を削除"
+                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -2286,351 +2365,325 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            2. 自主練メニュー設定 & 曜日別スケジュール作成
-           ============================================================== */}
         {activeTab === 'menu' && (
           <div className="space-y-6">
-            {/* 新規練習メニュー登録 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-              <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-4">
-                <Plus className="w-5 h-5 text-blue-900" />
-                <span>自主練メニューの登録・目標設定</span>
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                  <ClipboardList className="w-5 h-5 text-blue-900" />
+                  <span>週間スケジュール表（曜日ごとの実施メニュー設定）</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={handleRunMenuAiCoach}
+                  disabled={isMenuAiLoading}
+                  className="flex items-center gap-2 bg-gradient-to-r from-blue-950 to-slate-900 text-amber-400 font-black text-xs sm:text-sm px-4 py-2.5 rounded-xl shadow transition disabled:opacity-60"
+                >
+                  {isMenuAiLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                  <span>AIコーチ会議で最適曜日メニューを提案</span>
+                </button>
+              </div>
 
-              <form onSubmit={handleAddMenu} className="grid grid-cols-1 sm:grid-cols-12 gap-3 mb-6 bg-slate-50 p-4 rounded-xl border border-slate-200">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-slate-900 text-white">
+                      <th className="text-left p-3 rounded-tl-xl">練習メニュー</th>
+                      {DAYS_OF_WEEK.map((d) => (
+                        <th key={d.key} className="p-3 text-center w-12">
+                          {d.label}
+                        </th>
+                      ))}
+                      <th className="p-3 text-center rounded-tr-xl w-14">削除</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {menus.map((m) => (
+                      <tr key={m.id} className="border-b border-slate-200 hover:bg-slate-50">
+                        <td className="p-3 font-bold text-slate-900">
+                          <span className="inline-block text-[10px] font-black bg-slate-200 text-slate-800 px-1.5 py-0.5 rounded mr-1.5">
+                            {m.category}
+                          </span>
+                          {m.name}
+                          <span className="text-slate-500 font-normal ml-1.5">
+                            （目標 {m.dailyTarget}{m.unit}）
+                          </span>
+                        </td>
+                        {DAYS_OF_WEEK.map((d) => {
+                          const checked = (weeklySchedule[d.key] || []).includes(m.id);
+                          return (
+                            <td key={d.key} className="p-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => toggleMenuInDay(d.key, m.id)}
+                                className={`w-7 h-7 rounded-lg font-black transition ${
+                                  checked
+                                    ? 'bg-blue-950 text-amber-400 shadow-sm'
+                                    : 'bg-slate-100 text-slate-300 hover:bg-slate-200'
+                                }`}
+                              >
+                                {checked ? '●' : '・'}
+                              </button>
+                            </td>
+                          );
+                        })}
+                        <td className="p-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMenu(m.id)}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <AiCoachPanel feedback={menuAiFeedback} showApplyButton />
+            </div>
+
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+              <h3 className="text-base font-black text-slate-900 flex items-center gap-2 mb-3">
+                <Plus className="w-5 h-5 text-blue-900" />
+                <span>新しい自主練メニューを追加</span>
+              </h3>
+              <form onSubmit={handleAddMenu} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                 <div className="sm:col-span-5">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">練習内容（筋トレ種目など自由に追加）</label>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">メニュー名</label>
                   <input
                     type="text"
                     required
-                    value={newMenu.name}
-                    onChange={(e) => setNewMenu({ ...newMenu, name: e.target.value })}
-                    placeholder="例：ベンチプレス 40kg / ハードルジャンプ"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    value={newMenuForm.name}
+                    onChange={(e) => setNewMenuForm({ ...newMenuForm, name: e.target.value })}
+                    placeholder="例：ロングティー打撃"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                   />
                 </div>
                 <div className="sm:col-span-3">
                   <label className="block text-xs font-bold text-slate-600 mb-1">カテゴリー</label>
                   <select
-                    value={newMenu.category}
-                    onChange={(e) => setNewMenu({ ...newMenu, category: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    value={newMenuForm.category}
+                    onChange={(e) => setNewMenuForm({ ...newMenuForm, category: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white"
                   >
                     <option value="打撃">打撃</option>
-                    <option value="守備">守備（捕手・野手）</option>
+                    <option value="守備">守備</option>
                     <option value="走塁・敏捷">走塁・敏捷</option>
                     <option value="筋トレ">筋トレ</option>
-                    <option value="コンディショニング">柔軟・コンディショニング</option>
+                    <option value="コンディショニング">コンディショニング</option>
                   </select>
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">1日の目標数</label>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">1日目標</label>
                   <input
                     type="number"
                     min="1"
                     required
-                    value={newMenu.dailyTarget}
-                    onChange={(e) => setNewMenu({ ...newMenu, dailyTarget: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    value={newMenuForm.dailyTarget}
+                    onChange={(e) => setNewMenuForm({ ...newMenuForm, dailyTarget: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                   />
                 </div>
-                <div className="sm:col-span-2 flex flex-col justify-end">
-                  <div className="flex gap-1.5">
-                    <select
-                      value={newMenu.unit}
-                      onChange={(e) => setNewMenu({ ...newMenu, unit: e.target.value })}
-                      className="w-16 rounded-lg border border-slate-300 px-2 py-2 text-sm bg-white"
-                    >
-                      <option value="回">回</option>
-                      <option value="本">本</option>
-                      <option value="球">球</option>
-                      <option value="セット">セット</option>
-                      <option value="分">分</option>
-                      <option value="m">m</option>
-                    </select>
-                    <button
-                      type="submit"
-                      className="flex-1 bg-blue-900 hover:bg-blue-800 text-white font-bold text-sm px-3 py-2 rounded-lg transition"
-                    >
-                      追加
-                    </button>
-                  </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-600 mb-1">単位</label>
+                  <input
+                    type="text"
+                    required
+                    value={newMenuForm.unit}
+                    onChange={(e) => setNewMenuForm({ ...newMenuForm, unit: e.target.value })}
+                    placeholder="本/球/回/分"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-12 flex justify-end">
+                  <button
+                    type="submit"
+                    className="bg-blue-950 hover:bg-blue-900 text-amber-400 font-black text-sm px-6 py-2.5 rounded-xl shadow transition"
+                  >
+                    メニューを追加する
+                  </button>
                 </div>
               </form>
-
-              {/* 登録済みメニュー一覧（目標回数直接編集可能） */}
-              <div className="space-y-2">
-                {menus.map((m) => (
-                  <div
-                    key={m.id}
-                    className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-slate-200 hover:bg-slate-50"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-blue-950 text-amber-400">
-                        {m.category}
-                      </span>
-                      <span className="font-bold text-sm text-slate-900">{m.name}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-slate-500">1日目標:</span>
-                      <input
-                        type="number"
-                        min="1"
-                        value={m.dailyTarget}
-                        onChange={(e) => {
-                          const val = Math.max(1, Number(e.target.value));
-                          setMenus((prev) => prev.map((item) => (item.id === m.id ? { ...item, dailyTarget: val } : item)));
-                        }}
-                        className="w-16 border border-slate-300 rounded-lg px-2 py-1 text-right text-sm font-bold"
-                      />
-                      <span className="text-xs font-bold text-slate-600 w-8">{m.unit}</span>
-                      <button
-                        onClick={() => handleDeleteMenu(m.id)}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg transition"
-                        title="削除"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* AIコーチメニュー診断ボタン */}
-              <div className="mt-6 pt-5 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h3 className="font-black text-slate-900 text-sm sm:text-base">
-                    AIコーチ陣によるメニュー診断＆曜日別スケジュール提案
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    海登選手の年齢（{age}歳）・体格（{latestBody.height}cm/{latestBody.weight}kg）・守備位置（{profile.positions.join('・')}）を考慮して最適化します。
-                  </p>
-                </div>
-                <button
-                  onClick={handleDiagnoseMenuPlan}
-                  disabled={isMenuAiLoading}
-                  className="flex items-center justify-center gap-2 bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-slate-950 font-black px-5 py-3 rounded-xl shadow-md transition active:scale-95 shrink-0"
-                >
-                  {isMenuAiLoading ? (
-                    <>
-                      <RefreshCw className="w-5 h-5 animate-spin" />
-                      <span>4名のAIコーチが緊急ミーティング中...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-5 h-5" />
-                      <span>AIコーチ会議を開く（メニュー診断・曜日提案）</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <AiCoachPanel feedback={menuAiDiagnosis} showApplyButton={true} />
-            </div>
-
-            {/* 曜日別練習スケジュールマトリクス */}
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 overflow-x-auto">
-              <div className="mb-4">
-                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                  <Calendar className="w-5 h-5 text-blue-900" />
-                  <span>曜日別・自主練スケジュール表（チェックでカスタマイズ）</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  ここで設定した曜日ごとのメニューが、「今日の自主練・日記」画面に自動で表示されます。
-                </p>
-              </div>
-
-              <table className="w-full min-w-[640px] border-collapse text-sm">
-                <thead>
-                  <tr className="bg-slate-900 text-white">
-                    <th className="text-left p-3 rounded-tl-xl font-bold">練習メニュー</th>
-                    {DAYS_OF_WEEK.map((d, i) => (
-                      <th
-                        key={d.key}
-                        className={`p-3 text-center font-black w-14 ${
-                          i === DAYS_OF_WEEK.length - 1 ? 'rounded-tr-xl' : ''
-                        } ${d.key === 'sat' ? 'text-sky-300' : d.key === 'sun' ? 'text-rose-300' : ''}`}
-                      >
-                        {d.label}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {menus.map((m) => (
-                    <tr key={m.id} className="border-b border-slate-200 hover:bg-slate-50">
-                      <td className="p-3 font-bold text-slate-800">
-                        <div>{m.name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          目標: {m.dailyTarget}{m.unit}
-                        </div>
-                      </td>
-                      {DAYS_OF_WEEK.map((d) => {
-                        const checked = (weeklySchedule[d.key] || []).includes(m.id);
-                        return (
-                          <td key={d.key} className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => toggleDayMenu(d.key, m.id)}
-                              className={`w-9 h-9 rounded-xl font-black transition inline-flex items-center justify-center ${
-                                checked
-                                  ? 'bg-blue-900 text-amber-400 shadow-sm'
-                                  : 'bg-slate-100 text-slate-300 hover:bg-slate-200'
-                              }`}
-                            >
-                              {checked ? <Check className="w-5 h-5" /> : '・'}
-                            </button>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
           </div>
         )}
 
-        {/* ==============================================================
-            3. 集計ダッシュボード（週・月・年・累計）
-           ============================================================== */}
         {activeTab === 'stats' && (
           <div className="space-y-6">
-            {/* 期間切り替えヘッダー */}
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                  <BarChart3 className="w-5 h-5 text-blue-900" />
-                  <span>自主練・積み上げ集計ダッシュボード</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  期間を切り替えて、素振りや筋トレなどの累計努力量を可視化します。
-                </p>
-              </div>
-
-              <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
-                {[
-                  { id: 'week', label: '今週' },
-                  { id: 'month', label: '今月' },
-                  { id: 'year', label: '今年' },
-                  { id: 'all', label: '累計（全期間）' },
-                ].map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => setSummaryPeriod(p.id)}
-                    className={`px-3.5 py-2 rounded-lg text-xs sm:text-sm font-black transition ${
-                      summaryPeriod === p.id
-                        ? 'bg-blue-950 text-amber-400 shadow'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* サマリーカード群 */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <div className="bg-gradient-to-br from-blue-950 to-slate-900 text-white rounded-2xl p-5 shadow-md border border-blue-800">
-                <div className="text-xs font-bold text-amber-400 mb-1">練習実施日数</div>
-                <div className="text-3xl font-black">
-                  {aggregatedPracticeStats.activeDays} <span className="text-base font-bold text-slate-300">日</span>
-                </div>
-                <div className="text-xs text-slate-400 mt-2">継続は最大の才能なり！</div>
-              </div>
-
-              {aggregatedPracticeStats.items.map((item) => (
-                <div key={item.id} className="bg-white rounded-2xl p-5 shadow-sm border border-slate-200 flex flex-col justify-between">
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
-                        {item.category}
-                      </span>
-                      <span className="text-xs font-bold text-slate-400">実施 {item.daysDone}日</span>
-                    </div>
-                    <h3 className="font-bold text-slate-900 text-sm line-clamp-1">{item.name}</h3>
-                  </div>
-                  <div className="mt-4 flex items-baseline justify-between">
-                    <div className="text-2xl sm:text-3xl font-black text-blue-950">
-                      {item.total.toLocaleString()}
-                      <span className="text-sm font-bold text-slate-500 ml-1">{item.unit}</span>
-                    </div>
-                    <div className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
-                      1日目標 {item.dailyTarget}{item.unit}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* 直近14日間の推移グラフ */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-              <h3 className="font-black text-slate-900 text-base mb-4 flex items-center gap-2">
-                <TrendingUp className="w-5 h-5 text-blue-900" />
-                <span>直近14日間の自主練ボリューム推移</span>
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                  <TrendingUp className="w-5 h-5 text-blue-900" />
+                  <span>直近14日間の自主練ボリューム推移</span>
+                </h2>
+              </div>
               <PracticeVolumeSvgChart data={recentChartData} />
             </div>
-          </div>
-        )}
 
-        {/* ==============================================================
-            4. 試合結果記録 & 成績自動計算（捕手・打撃特化 / 投手なし）
-           ============================================================== */}
-        {activeTab === 'games' && (
-          <div className="space-y-6">
-            {/* ヘッダー & 期間フィルター & 新規試合入力ボタン */}
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
-              <div>
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                  <Trophy className="w-5 h-5 text-amber-500" />
-                  <span>試合結果＆個人成績トラッカー（打撃・走塁・捕手守備）</span>
+                  <BarChart3 className="w-5 h-5 text-blue-900" />
+                  <span>期間別メニュー実施累計（練習日数：{aggregatedPracticeStats.activeDays}日）</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  打率・OPS・盗塁成功率・捕手の盗塁阻止率をリアルタイムで自動計算します。
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex bg-slate-100 p-1 rounded-xl">
+                <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
                   {[
-                    { id: 'all', label: '通算' },
-                    { id: 'year', label: '今年' },
+                    { id: 'week', label: '今週' },
                     { id: 'month', label: '今月' },
-                  ].map((f) => (
+                    { id: 'year', label: '今年' },
+                    { id: 'all', label: '累計' },
+                  ].map((p) => (
                     <button
-                      key={f.id}
-                      onClick={() => setGamePeriodFilter(f.id)}
+                      key={p.id}
+                      type="button"
+                      onClick={() => setSummaryPeriod(p.id)}
                       className={`px-3 py-1.5 rounded-lg text-xs font-black transition ${
-                        gamePeriodFilter === f.id ? 'bg-blue-950 text-amber-400' : 'text-slate-600'
+                        summaryPeriod === p.id
+                          ? 'bg-blue-950 text-amber-400 shadow'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      {f.label}
+                      {p.label}
                     </button>
                   ))}
                 </div>
+              </div>
 
-                <button
-                  onClick={() => setShowGameForm(!showGameForm)}
-                  className="flex items-center gap-1.5 bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-slate-950 font-black text-xs sm:text-sm px-4 py-2.5 rounded-xl shadow transition"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{showGameForm ? '入力フォームを閉じる' : '試合結果を入力する'}</span>
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                {aggregatedPracticeStats.items.map((item) => (
+                  <div key={item.id} className="rounded-xl border border-slate-200 p-4 bg-slate-50">
+                    <div className="text-[11px] font-black text-blue-900 mb-1">{item.category}</div>
+                    <div className="font-bold text-sm text-slate-900 mb-2">{item.name}</div>
+                    <div className="flex items-baseline justify-between">
+                      <div className="text-2xl font-black text-slate-950">
+                        {item.total.toLocaleString()}
+                        <span className="text-xs font-bold text-slate-600 ml-1">{item.unit}</span>
+                      </div>
+                      <span className="text-xs font-bold text-slate-500">実施 {item.daysDone}日</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'games' && (
+          <div className="space-y-6">
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                  <Trophy className="w-5 h-5 text-amber-500" />
+                  <span>通算・期間別 個人成績ダッシュボード</span>
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                    {[
+                      { id: 'all', label: '通算' },
+                      { id: 'year', label: '今年' },
+                      { id: 'month', label: '月別' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setGamePeriodFilter(f.id);
+                          if (f.id === 'month' && !selectedGameMonth) {
+                            setSelectedGameMonth(getTodayStr().slice(0, 7));
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black ${
+                          gamePeriodFilter === f.id
+                            ? 'bg-blue-950 text-amber-400'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  {gamePeriodFilter === 'month' && (
+                    <select
+                      value={selectedGameMonth}
+                      onChange={(e) => setSelectedGameMonth(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-black text-slate-900 shadow-sm"
+                    >
+                      {availableGameMonths.map((ym) => (
+                        <option key={ym} value={ym}>
+                          {ym.replace('-', '年')}月
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowGameForm(!showGameForm)}
+                    className="flex items-center gap-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs px-4 py-2 rounded-xl shadow"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>試合結果を登録</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+                <div className="bg-blue-950 text-white rounded-xl p-3.5">
+                  <div className="text-[11px] text-amber-400 font-bold">打率 (AVG)</div>
+                  <div className="text-2xl font-black">{formatRate(gameStats.avg)}</div>
+                  <div className="text-[11px] text-slate-300">
+                    {gameStats.ab}打数 {gameStats.hits}安打
+                  </div>
+                </div>
+                <div className="bg-blue-950 text-white rounded-xl p-3.5">
+                  <div className="text-[11px] text-amber-400 font-bold">OPS (出塁+長打)</div>
+                  <div className="text-2xl font-black">{formatRate(gameStats.ops)}</div>
+                  <div className="text-[11px] text-slate-300">
+                    出塁{formatRate(gameStats.obp)} / 長打{formatRate(gameStats.slg)}
+                  </div>
+                </div>
+                <div className="bg-slate-900 text-white rounded-xl p-3.5">
+                  <div className="text-[11px] text-sky-300 font-bold">捕手・盗塁阻止率</div>
+                  <div className="text-2xl font-black">{formatRate(gameStats.caughtStealingPct)}</div>
+                  <div className="text-[11px] text-slate-300">
+                    盗塁刺{gameStats.catcherCs} / 企図{gameStats.catcherAttempts}
+                  </div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                  <div className="text-[11px] text-slate-500 font-bold">本塁打 / 打点</div>
+                  <div className="text-xl font-black text-slate-900">
+                    {gameStats.hr}本 / {gameStats.rbi}点
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    二塁打{gameStats.doubles}・三塁打{gameStats.triples}
+                  </div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                  <div className="text-[11px] text-slate-500 font-bold">盗塁 (成功率)</div>
+                  <div className="text-xl font-black text-slate-900">
+                    {gameStats.sb}個 ({gameStats.sbRate.toFixed(0)}%)
+                  </div>
+                  <div className="text-[11px] text-slate-500">盗塁死 {gameStats.cs}</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                  <div className="text-[11px] text-slate-500 font-bold">チーム戦績</div>
+                  <div className="text-xl font-black text-slate-900">
+                    {gameStats.wins}勝{gameStats.losses}敗{gameStats.draws}分
+                  </div>
+                  <div className="text-[11px] text-slate-500">全 {gameStats.games} 試合</div>
+                </div>
               </div>
             </div>
 
-            {/* 試合結果入力フォーム */}
             {showGameForm && (
-              <form onSubmit={handleAddGame} className="bg-white rounded-2xl shadow-md border-2 border-blue-900 p-5 space-y-5">
-                <h3 className="font-black text-blue-950 text-base border-b border-slate-200 pb-2">
-                  新規試合スコア・成績登録
-                </h3>
-
-                {/* 基本情報 */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <form
+                onSubmit={handleAddGame}
+                className="bg-white rounded-2xl shadow-md border-2 border-amber-400 p-5 space-y-4"
+              >
+                <h3 className="text-base font-black text-slate-900">新しい試合スコア入力</h3>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div>
                     <label className="block text-xs font-bold text-slate-600 mb-1">試合日</label>
                     <input
@@ -2642,143 +2695,103 @@ function getOrCreateSheet(ss, name, headers) {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 mb-1">場所（球場名）</label>
-                    <input
-                      type="text"
-                      value={newGame.location}
-                      onChange={(e) => setNewGame({ ...newGame, location: e.target.value })}
-                      placeholder="例：福知山市営球場"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-600 mb-1">対戦相手 *</label>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">対戦相手</label>
                     <input
                       type="text"
                       required
+                      placeholder="例：〇〇シニア"
                       value={newGame.opponent}
                       onChange={(e) => setNewGame({ ...newGame, opponent: e.target.value })}
-                      placeholder="例：〇〇中学野球部"
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 mb-1">勝敗</label>
-                    <select
-                      value={newGame.result}
-                      onChange={(e) => setNewGame({ ...newGame, result: e.target.value })}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold"
-                    >
-                      <option value="勝">勝ち（WIN）</option>
-                      <option value="敗">負け（LOSE）</option>
-                      <option value="分">引き分け（DRAW）</option>
-                    </select>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">球場名</label>
+                    <input
+                      type="text"
+                      placeholder="例：市営球場"
+                      value={newGame.location}
+                      onChange={(e) => setNewGame({ ...newGame, location: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
                   </div>
-                  <div className="flex items-end gap-2">
-                    <div className="flex-1">
+                  <div className="grid grid-cols-3 gap-1">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">勝敗</label>
+                      <select
+                        value={newGame.result}
+                        onChange={(e) => setNewGame({ ...newGame, result: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm bg-white"
+                      >
+                        <option value="勝">勝</option>
+                        <option value="敗">敗</option>
+                        <option value="分">分</option>
+                      </select>
+                    </div>
+                    <div>
                       <label className="block text-xs font-bold text-slate-600 mb-1">自得点</label>
                       <input
                         type="number"
                         min="0"
+                        placeholder="0"
                         value={newGame.myScore}
-                        onChange={(e) => setNewGame({ ...newGame, myScore: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm text-center font-bold"
+                        onChange={(e) => setNewGame({ ...newGame, myScore: e.target.value === '' ? '' : String(Number(e.target.value)) })}
+                        className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
                       />
                     </div>
-                    <span className="pb-2 font-black text-slate-400">-</span>
-                    <div className="flex-1">
-                      <label className="block text-xs font-bold text-slate-600 mb-1">相手得点</label>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">相手点</label>
                       <input
                         type="number"
                         min="0"
+                        placeholder="0"
                         value={newGame.oppScore}
-                        onChange={(e) => setNewGame({ ...newGame, oppScore: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm text-center font-bold"
+                        onChange={(e) => setNewGame({ ...newGame, oppScore: e.target.value === '' ? '' : String(Number(e.target.value)) })}
+                        className="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm"
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* 打撃・走塁成績 */}
-                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                  <div className="text-xs font-black text-blue-950 mb-3">■ 打撃・走塁成績</div>
-                  <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-11 gap-2.5">
-                    {[
-                      { key: 'pa', label: '打席' },
-                      { key: 'ab', label: '打数' },
-                      { key: 'hits', label: '安打計' },
-                      { key: 'doubles', label: '二塁打' },
-                      { key: 'triples', label: '三塁打' },
-                      { key: 'hr', label: '本塁打' },
-                      { key: 'rbi', label: '打点' },
-                      { key: 'runs', label: '得点' },
-                      { key: 'bb', label: '四死球' },
-                      { key: 'so', label: '三振' },
-                      { key: 'sac', label: '犠打飛' },
-                      { key: 'sb', label: '盗塁成功' },
-                      { key: 'cs', label: '盗塁死' },
-                    ].map((field) => (
-                      <div key={field.key}>
-                        <label className="block text-[11px] font-bold text-slate-600 mb-1">{field.label}</label>
-                        <input
-                          type="number"
-                          min="0"
-                          value={newGame[field.key]}
-                          onChange={(e) => setNewGame({ ...newGame, [field.key]: Number(e.target.value) })}
-                          className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-center font-bold bg-white"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 捕手守備成績（投手欄なし・盗塁阻止特化） */}
-                <div className="bg-amber-50/70 p-4 rounded-xl border border-amber-300">
-                  <div className="text-xs font-black text-amber-900 mb-3 flex items-center gap-1.5">
-                    <Shield className="w-4 h-4 text-amber-600" />
-                    <span>■ 捕手守備成績（キャッチャー専用スタッツ）</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-xl">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">盗塁刺（アウトにした数）</label>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                  {[
+                    { key: 'pa', label: '打席' },
+                    { key: 'ab', label: '打数' },
+                    { key: 'hits', label: '安打計' },
+                    { key: 'doubles', label: '二塁打' },
+                    { key: 'triples', label: '三塁打' },
+                    { key: 'hr', label: '本塁打' },
+                    { key: 'rbi', label: '打点' },
+                    { key: 'runs', label: '得点' },
+                    { key: 'bb', label: '四死球' },
+                    { key: 'so', label: '三振' },
+                    { key: 'sb', label: '盗塁' },
+                    { key: 'cs', label: '盗塁死' },
+                    { key: 'catcherCs', label: '捕手盗塁刺' },
+                    { key: 'catcherSbAllowed', label: '捕手許盗塁' },
+                    { key: 'passedBalls', label: '捕逸' },
+                  ].map((field) => (
+                    <div key={field.key}>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">{field.label}</label>
                       <input
                         type="number"
                         min="0"
-                        value={newGame.catcherCs}
-                        onChange={(e) => setNewGame({ ...newGame, catcherCs: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-amber-400 px-3 py-2 text-sm text-center font-black bg-white"
+                        placeholder="0"
+                        value={newGame[field.key]}
+                        onChange={(e) => setNewGame({ ...newGame, [field.key]: e.target.value === '' ? '' : String(Number(e.target.value)) })}
+                        className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm font-bold"
                       />
                     </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">許盗塁（セーフにされた数）</label>
-                      <input
-                        type="number"
-                        min="0"
-                        value={newGame.catcherSbAllowed}
-                        onChange={(e) => setNewGame({ ...newGame, catcherSbAllowed: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-amber-400 px-3 py-2 text-sm text-center font-black bg-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">捕逸（パスボール）</label>
-                      <input
-                        type="number"
-                        min="0"
-                        value={newGame.passedBalls}
-                        onChange={(e) => setNewGame({ ...newGame, passedBalls: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-amber-400 px-3 py-2 text-sm text-center font-black bg-white"
-                      />
-                    </div>
-                  </div>
+                  ))}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1">試合振り返りメモ・リードの反省</label>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">試合振り返りメモ</label>
                   <input
                     type="text"
                     value={newGame.memo}
                     onChange={(e) => setNewGame({ ...newGame, memo: e.target.value })}
-                    placeholder="例：初球の入り方と二塁送球のステップが良かった！"
+                    placeholder="打席での狙い球やキャッチャーとしての反省点など"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
                 </div>
@@ -2787,147 +2800,74 @@ function getOrCreateSheet(ss, name, headers) {
                   <button
                     type="button"
                     onClick={() => setShowGameForm(false)}
-                    className="px-4 py-2.5 rounded-xl bg-slate-200 text-slate-700 font-bold text-sm"
+                    className="px-4 py-2 rounded-xl bg-slate-200 text-slate-800 font-bold text-xs"
                   >
                     キャンセル
                   </button>
                   <button
                     type="submit"
-                    className="px-6 py-2.5 rounded-xl bg-blue-950 text-amber-400 font-black text-sm shadow-lg"
+                    className="px-5 py-2 rounded-xl bg-blue-950 text-amber-400 font-black text-xs shadow"
                   >
-                    試合成績を保存する
+                    試合結果を保存する
                   </button>
                 </div>
               </form>
             )}
 
-            {/* 自動計算スタッツダッシュボード */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-              <div className="bg-gradient-to-br from-slate-900 to-blue-950 text-white rounded-2xl p-4 border border-blue-800 shadow">
-                <div className="text-[11px] font-bold text-amber-400">打率 (AVG)</div>
-                <div className="text-2xl sm:text-3xl font-black mt-1">{formatRate(gameStats.avg)}</div>
-                <div className="text-[11px] text-slate-300 mt-1">
-                  {gameStats.ab}打数 {gameStats.hits}安打
-                </div>
-              </div>
-
-              <div className="bg-gradient-to-br from-slate-900 to-blue-950 text-white rounded-2xl p-4 border border-blue-800 shadow">
-                <div className="text-[11px] font-bold text-amber-400">OPS（出塁+長打）</div>
-                <div className="text-2xl sm:text-3xl font-black mt-1">{formatRate(gameStats.ops)}</div>
-                <div className="text-[11px] text-slate-300 mt-1">
-                  出塁{formatRate(gameStats.obp)} / 長打{formatRate(gameStats.slg)}
-                </div>
-              </div>
-
-              <div className="bg-gradient-to-br from-amber-500 to-yellow-600 text-slate-950 rounded-2xl p-4 shadow border border-amber-300">
-                <div className="text-[11px] font-black flex items-center gap-1">
-                  <Shield className="w-3.5 h-3.5" /> 捕手・盗塁阻止率
-                </div>
-                <div className="text-2xl sm:text-3xl font-black mt-1">
-                  {formatRate(gameStats.caughtStealingPct)}
-                </div>
-                <div className="text-[11px] font-bold text-slate-900 mt-1">
-                  盗塁刺 {gameStats.catcherCs} / 企図 {gameStats.catcherAttempts}
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
-                <div className="text-[11px] font-bold text-slate-500">本塁打 / 打点</div>
-                <div className="text-2xl font-black text-slate-900 mt-1">
-                  {gameStats.hr}<span className="text-xs font-bold ml-0.5">本</span> / {gameStats.rbi}<span className="text-xs font-bold ml-0.5">点</span>
-                </div>
-                <div className="text-[11px] text-slate-500 mt-1">
-                  二塁打{gameStats.doubles}・三塁打{gameStats.triples}
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
-                <div className="text-[11px] font-bold text-slate-500">盗塁 / 成功率</div>
-                <div className="text-2xl font-black text-slate-900 mt-1">
-                  {gameStats.sb}<span className="text-xs font-bold ml-0.5">盗塁</span>
-                </div>
-                <div className="text-[11px] text-slate-500 mt-1">
-                  成功率 {gameStats.sbRate.toFixed(1)}%（盗塁死{gameStats.cs}）
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
-                <div className="text-[11px] font-bold text-slate-500">チーム戦績</div>
-                <div className="text-xl font-black text-slate-900 mt-1">
-                  {gameStats.wins}勝 {gameStats.losses}敗 {gameStats.draws}分
-                </div>
-                <div className="text-[11px] text-slate-500 mt-1">全 {gameStats.games} 試合出場</div>
-              </div>
-            </div>
-
-            {/* 試合履歴リスト */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-              <h3 className="font-black text-slate-900 text-base mb-4">試合結果一覧（{filteredGames.length}試合）</h3>
+              <h3 className="text-base font-black text-slate-900 mb-3">
+                試合記録一覧（{filteredGames.length}試合）
+              </h3>
               {filteredGames.length === 0 ? (
-                <p className="text-sm text-slate-500 text-center py-6">該当期間の試合記録がありません。</p>
+                <p className="text-sm text-slate-500 py-6 text-center">該当期間の試合記録はまだありません。</p>
               ) : (
                 <div className="space-y-3">
-                  {filteredGames.map((g) => {
-                    const att = Number(g.catcherCs || 0) + Number(g.catcherSbAllowed || 0);
-                    return (
-                      <div
-                        key={g.id}
-                        className="rounded-xl border border-slate-200 p-4 hover:bg-slate-50 transition flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`text-xs font-black px-2.5 py-0.5 rounded-md ${
-                                g.result === '勝'
-                                  ? 'bg-emerald-600 text-white'
-                                  : g.result === '敗'
-                                  ? 'bg-rose-600 text-white'
-                                  : 'bg-slate-500 text-white'
-                              }`}
-                            >
-                              {g.result} {g.myScore} - {g.oppScore}
-                            </span>
-                            <span className="text-xs font-bold text-slate-500">{g.date}</span>
-                            <span className="font-black text-slate-900 text-sm sm:text-base">
-                              vs {g.opponent}
-                            </span>
-                            {g.location && (
-                              <span className="text-xs text-slate-500">@{g.location}</span>
-                            )}
-                          </div>
-                          {g.memo && <p className="text-xs text-slate-600">「{g.memo}」</p>}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="bg-blue-50 text-blue-950 font-bold px-2.5 py-1 rounded-lg border border-blue-200">
-                            打撃：{g.ab}打数{g.hits}安打 {g.hr > 0 ? `${g.hr}本塁打 ` : ''}{g.rbi}打点 {g.sb > 0 ? `${g.sb}盗塁` : ''}
-                          </span>
-                          <span className="bg-amber-50 text-amber-950 font-bold px-2.5 py-1 rounded-lg border border-amber-300">
-                            捕手：盗塁刺 {g.catcherCs} / 許盗塁 {g.catcherSbAllowed}（阻止 {att > 0 ? `${Math.round((g.catcherCs / att) * 100)}%` : '-'}）
-                          </span>
-                          <button
-                            onClick={() => handleDeleteGame(g.id)}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg"
-                            title="試合記録を削除"
+                  {filteredGames.map((g) => (
+                    <div key={g.id} className="rounded-xl border border-slate-200 p-4 bg-slate-50">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-slate-500">{g.date}</span>
+                          <span
+                            className={`text-xs font-black px-2 py-0.5 rounded ${
+                              g.result === '勝'
+                                ? 'bg-emerald-600 text-white'
+                                : g.result === '敗'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-slate-600 text-white'
+                            }`}
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                            {g.result} ({g.myScore}-{g.oppScore})
+                          </span>
+                          <span className="font-black text-sm text-slate-900">vs {g.opponent}</span>
+                          {g.location && <span className="text-xs text-slate-500">@ {g.location}</span>}
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteGame(g.id)}
+                          className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
-                    );
-                  })}
+                      <div className="flex flex-wrap gap-3 text-xs font-bold text-slate-700 mb-1.5">
+                        <span>
+                          打撃：{g.ab}打数{g.hits}安打（二{g.doubles}・三{g.triples}・本{g.hr}）/ {g.rbi}打点 / {g.bb}四死球
+                        </span>
+                        <span>
+                          走塁・守備：盗塁{g.sb} / 捕手盗塁刺{g.catcherCs}（許盗塁{g.catcherSbAllowed}）
+                        </span>
+                      </div>
+                      {g.memo && <p className="text-xs text-slate-600 bg-white p-2 rounded-lg border border-slate-200">{g.memo}</p>}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* ==============================================================
-            5. 選手プロフィール・体格記録（生年月日・守備・身長体重推移）
-           ============================================================== */}
         {activeTab === 'profile' && (
           <div className="space-y-6">
-            {/* 基本プロフィール・複数守備選択 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-4">
                 <User className="w-5 h-5 text-blue-900" />
@@ -3001,7 +2941,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* 身長・体重記録 & 成長曲線グラフ */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
@@ -3063,12 +3002,8 @@ function getOrCreateSheet(ss, name, headers) {
           </div>
         )}
 
-        {/* ==============================================================
-            6. AIエンジン（Gemini API）＆ Googleスプレッドシート連携
-           ============================================================== */}
         {activeTab === 'sheets' && (
           <div className="space-y-6">
-            {/* Gemini API リアルタイムAIコーチ設定カード */}
             <div className="bg-white rounded-2xl shadow-sm border-2 border-amber-400/80 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
@@ -3119,8 +3054,8 @@ function getOrCreateSheet(ss, name, headers) {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold bg-white"
                   >
+                    <option value="gemini-3.8-flash">gemini-3.8-flash（最新・おすすめ）</option>
                     <option value="gemini-2.5-flash">gemini-2.5-flash（高速・標準）</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro（高精度・深い分析）</option>
                     <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                   </select>
                 </div>
@@ -3151,19 +3086,18 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* GASウェブアプリ自動同期設定 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-2">
                 <Link2 className="w-5 h-5 text-emerald-600" />
                 <span>Googleスプレッドシート自動連携（Google Apps Script）</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 mb-4 leading-relaxed">
-                Googleスプレッドシートに以下のスクリプトを設定してウェブアプリURLを登録すると、自主練記録・AIコーチコメント・試合結果・体格記録が自動でスプレッドシートのシートに追記されます。
+                Googleスプレッドシートに以下のスクリプトを設定してウェブアプリURLを登録すると、自主練記録・AIコーチコメント・試合結果・体格記録が自動でスプレッドシートのシートに追記され、親子2台のスマホ間でデータ同期ができます。
               </p>
 
               <div className="mb-5">
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Google Apps Script ウェブアプリURL（任意・空欄でもブラウザ内に自動保存されます）
+                  Google Apps Script ウェブアプリURL（親子2台のスマホに同じURLを入れるとデータ共有できます）
                 </label>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <input
@@ -3181,9 +3115,32 @@ function getOrCreateSheet(ss, name, headers) {
                     URLを保存
                   </button>
                 </div>
+                {gasUrl.trim() && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await pushFullStateToCloud();
+                        showToast('現在のスマホのデータをクラウドへアップロードしました！');
+                      }}
+                      className="flex items-center gap-1.5 bg-blue-950 hover:bg-blue-900 text-amber-400 font-black text-xs px-4 py-2.5 rounded-xl shadow transition"
+                    >
+                      <Upload className="w-4 h-4" />
+                      <span>今の記録をクラウドへ送信（海登くん側）</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => pullFullStateFromCloud(false)}
+                      disabled={isCloudSyncing}
+                      className="flex items-center gap-1.5 bg-sky-700 hover:bg-sky-600 text-white font-black text-xs px-4 py-2.5 rounded-xl shadow transition"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${isCloudSyncing ? 'animate-spin' : ''}`} />
+                      <span>クラウドから最新記録を受信（お父様側）</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* GASコードコピー欄 */}
               <div className="bg-slate-900 rounded-xl p-4 text-slate-100">
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-bold text-amber-400">
@@ -3204,7 +3161,6 @@ function getOrCreateSheet(ss, name, headers) {
               </div>
             </div>
 
-            {/* CSVエクスポート & JSONバックアップ復元 */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2 mb-4">
                 <Download className="w-5 h-5 text-blue-900" />
@@ -3250,7 +3206,6 @@ function getOrCreateSheet(ss, name, headers) {
         )}
       </main>
 
-      {/* スマホ用ボトムナビゲーションバー */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-slate-950 text-white border-t border-amber-500/40 z-40 px-1 py-1.5 shadow-2xl">
         <div className="grid grid-cols-7 gap-0.5">
           {[
